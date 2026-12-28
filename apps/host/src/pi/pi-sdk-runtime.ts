@@ -1,12 +1,26 @@
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { SessionInfo } from "@earendil-works/pi-coding-agent";
 import type { SessionCatalog } from "../types.js";
+import { boundedText, cacheSessionProject, comparisonKey, PiSessionHistoryReader } from "./pi-session-history.js";
 
 const PI_SDK_PACKAGE = "@earendil-works/pi-coding-agent";
+const SDK_SUMMARY_TTL_MS = 4_000;
+
+function sdkPaths() {
+  return {
+    injected: process.env.PI_PACKAGE_DIR?.trim(),
+    nodePath: process.env.NODE_PATH,
+    path: process.env.PATH,
+    agentDir: process.env.PI_CODING_AGENT_DIR,
+    home: homedir(),
+  };
+}
+
+type SdkPaths = ReturnType<typeof sdkPaths>;
 
 /** Host 用到的 Pi SDK 运行时子集：只做只读会话枚举 */
 type PiSdkRuntime = Pick<typeof import("@earendil-works/pi-coding-agent"), "SessionManager">;
@@ -42,19 +56,39 @@ async function entryFromPackageDir(packageDir: string): Promise<string | undefin
   }
 }
 
+function usableRuntime(module: unknown): PiSdkRuntime | undefined {
+  const sdk = module as Partial<PiSdkRuntime>;
+  return typeof sdk.SessionManager?.list === "function" ? sdk as PiSdkRuntime : undefined;
+}
+
 async function importPackageDir(packageDir: string): Promise<PiSdkRuntime | undefined> {
   const entry = await entryFromPackageDir(packageDir);
   if (!entry) return undefined;
   try {
-    return (await import(pathToFileURL(entry).href)) as PiSdkRuntime;
+    return usableRuntime(await import(pathToFileURL(entry).href));
   } catch {
     return undefined;
   }
 }
 
-export async function findManagedPiSdkPackageDir(): Promise<string | undefined> {
-  const agentDir = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+/** agent 根由 Host 的本地配置决定，与客户端选择的项目目录无关。 */
+function piAgentDir({ agentDir: dir, home }: SdkPaths): string {
+  if (!dir) return join(home, ".pi", "agent");
+  if (dir === "~") return home;
+  if (dir.startsWith("~/") || (process.platform === "win32" && dir.startsWith("~\\"))) {
+    return resolve(join(home, dir.slice(2)));
+  }
+  // 与 Pi 一致，支持本地 file URL 和 MSYS/WSL 盘符路径。
+  if (process.platform === "win32" && !dir.includes("\\")) {
+    const drive = dir.match(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i);
+    if (drive) return resolve(`${drive[1]}:\\${(drive[2] ?? "").replaceAll("/", "\\")}`);
+  }
+  return resolve(dir.startsWith("file://") ? fileURLToPath(dir) : dir);
+}
+
+async function managedPiSdkPackageDir(paths: SdkPaths): Promise<string | undefined> {
   try {
+    const agentDir = piAgentDir(paths);
     const version = (await readFile(join(agentDir, "install", "current-version"), "utf8")).trim();
     if (!/^[A-Za-z0-9][A-Za-z0-9.+-]*$/.test(version)) return undefined;
     const packageDir = join(
@@ -71,18 +105,23 @@ export async function findManagedPiSdkPackageDir(): Promise<string | undefined> 
   }
 }
 
+export function findManagedPiSdkPackageDir(): Promise<string | undefined> {
+  return managedPiSdkPackageDir(sdkPaths());
+}
+
 /**
  * PATH / NODE_PATH 推导出的全局 node_modules 候选。
  * npm 全局布局差异大：homebrew/nvm 是 `<prefix>/bin` → `<prefix>/lib/node_modules`，
  * Windows 是 `%APPDATA%\npm` → 其下直接是包目录。用两侧推导代替写死平台前缀。
  */
-function globalNodeModulesRoots(): string[] {
+function globalNodeModulesRoots({ nodePath, path }: SdkPaths): string[] {
   const roots = new Set<string>();
   const add = (dir: string): void => {
     if (dir.length > 0 && existsSync(dir)) roots.add(dir);
   };
-  for (const dir of (process.env.NODE_PATH ?? "").split(delimiter)) add(dir);
-  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+  for (const dir of (nodePath ?? "").split(delimiter)) add(dir);
+  for (const dir of (path ?? "").split(delimiter)) {
+    if (!dir) continue;
     add(join(dir, "node_modules"));
     add(join(dir, "..", "lib", "node_modules"));
   }
@@ -100,44 +139,104 @@ function globalNodeModulesRoots(): string[] {
  *  3. 全局 node_modules：Pi 装在全局、Host 独立安装；
  *  4. Pi managed install：从 `PI_CODING_AGENT_DIR/install/current-version` 定位当前 release。
  */
-export async function loadPiSdk(): Promise<PiSdkRuntime> {
-  const injected = process.env.PI_PACKAGE_DIR?.trim();
+async function resolvePiSdk(paths: SdkPaths): Promise<PiSdkRuntime | undefined> {
+  const { injected } = paths;
   if (injected) {
     const fromHost = await importPackageDir(injected);
     if (fromHost) return fromHost;
   }
   try {
-    return (await import("@earendil-works/pi-coding-agent")) as PiSdkRuntime;
+    const normal = usableRuntime(await import("@earendil-works/pi-coding-agent"));
+    if (normal) return normal;
   } catch {
     // 常规解析不可用 → 继续尝试全局安装前缀
   }
-  for (const root of globalNodeModulesRoots()) {
+  for (const root of globalNodeModulesRoots(paths)) {
     const fromGlobal = await importPackageDir(join(root, PI_SDK_PACKAGE));
     if (fromGlobal) return fromGlobal;
   }
-  const managedPackageDir = await findManagedPiSdkPackageDir();
-  if (managedPackageDir) {
-    const fromManaged = await importPackageDir(managedPackageDir);
-    if (fromManaged) return fromManaged;
-  }
+  const managedPackageDir = await managedPiSdkPackageDir(paths);
+  return managedPackageDir ? importPackageDir(managedPackageDir) : undefined;
+}
+
+export async function loadPiSdk(): Promise<PiSdkRuntime> {
+  const paths = sdkPaths();
+  const sdk = await resolvePiSdk(paths);
+  if (sdk) return sdk;
   throw new Error(
-    `无法加载 Pi SDK runtime ${PI_SDK_PACKAGE}（PI_PACKAGE_DIR=${injected ?? "未设置"}）。`
+    `无法加载 Pi SDK runtime ${PI_SDK_PACKAGE}（PI_PACKAGE_DIR=${paths.injected ?? "未设置"}）。`
     + "请确保 Pi 的 Node SDK 包已安装，且 PI_PACKAGE_DIR（如设置）指向包含可导入入口的 Pi package 目录。",
   );
 }
 
-/**
- * 只读持久化会话目录。
- *
- * Host 不再通过 Pi SDK 创建或附着 AgentSession；这里仅复用 SDK 的
- * SessionManager.list() 枚举已有 JSONL 索引，实际内容由 SessionQueryService 读取。
- * SDK 在首次列举时按需解析：解析失败只让会话接口显式报错，不再让整个 Host 进程起不来。
- */
-export class PiSessionCatalog implements SessionCatalog {
-  constructor(private readonly projectRoot = process.cwd()) {}
+type SdkSummary = Omit<SessionInfo, "allMessagesText">;
 
-  async listSessions(cwd?: string): Promise<SessionInfo[]> {
-    const { SessionManager } = await loadPiSdk();
-    return SessionManager.list(cwd ?? this.projectRoot);
+interface SdkEnvironment {
+  key: string;
+  runtime: Promise<PiSdkRuntime | undefined>;
+  snapshots: Map<string, { summaries: SdkSummary[]; expiresAt: number }>;
+  flights: Map<string, Promise<SdkSummary[]>>;
+}
+
+async function readSdkSummaries(sdk: PiSdkRuntime, requestedCwd: string): Promise<SdkSummary[]> {
+  const project = resolve(requestedCwd);
+  const projectKey = comparisonKey(project);
+  const summaries: SdkSummary[] = [];
+  // Pi 的目录编码不可逆：只接受原始 cwd 与请求项目一致的记录，不能把碰撞目录注册到当前项目。
+  for (const record of await sdk.SessionManager.list(requestedCwd)) {
+    const { cwd, id, path, created, modified, messageCount, name, firstMessage, parentSessionPath } = record;
+    if (typeof cwd !== "string" || !isAbsolute(cwd) || cwd.includes("\0") || comparisonKey(resolve(cwd)) !== projectKey) continue;
+    // 只投影列表字段，不让全文或超长首条消息随摘要留在内存中。
+    summaries.push(Object.freeze({
+      id, cwd: project, path, created, modified, messageCount, parentSessionPath,
+      name: name && boundedText(name), firstMessage: firstMessage && boundedText(firstMessage),
+    }));
+  }
+  // 各页共用只读摘要，命中后不再复制全部记录。
+  Object.freeze(summaries);
+  return summaries;
+}
+
+/** 仅枚举既有历史。不得创建 AgentSession；只有 SDK 无法导入时才使用 Node 文件 reader。 */
+export class PiSessionCatalog implements SessionCatalog {
+  private readonly history = new PiSessionHistoryReader();
+  private sdk?: SdkEnvironment;
+
+  constructor(public readonly projectRoot = process.cwd()) {}
+
+  async listSessions(cwd?: string): Promise<unknown[]> {
+    const paths = sdkPaths();
+    const agentRoot = piAgentDir(paths);
+    const key = JSON.stringify([paths, agentRoot]);
+    // 切换 SDK 或 agent 根时整组换掉，旧请求即使延后完成也写不进新环境。
+    if (this.sdk?.key !== key) {
+      this.sdk = { key, runtime: resolvePiSdk(paths), snapshots: new Map(), flights: new Map() };
+    }
+    const { runtime, snapshots, flights } = this.sdk;
+    const sdk = await runtime;
+    if (!sdk) return this.history.list(agentRoot, cwd ?? resolve(this.projectRoot));
+
+    const requestedCwd = cwd ?? this.projectRoot;
+    const projectKey = comparisonKey(resolve(requestedCwd));
+    const cached = snapshots.get(projectKey);
+    if (cached) {
+      snapshots.delete(projectKey);
+      if (Date.now() < cached.expiresAt) {
+        snapshots.set(projectKey, cached);
+        return cached.summaries;
+      }
+    }
+    const pending = flights.get(projectKey);
+    if (pending) return pending;
+
+    // 仅成功时从完成时间起短暂复用。错误原样抛出，下一次请求可立即重试 SDK。
+    const refresh = readSdkSummaries(sdk, requestedCwd).then((summaries) => {
+      cacheSessionProject(snapshots, projectKey, {
+        summaries, expiresAt: Date.now() + SDK_SUMMARY_TTL_MS,
+      }, (entry) => entry.summaries.length);
+      return summaries;
+    }).finally(() => flights.delete(projectKey));
+    flights.set(projectKey, refresh);
+    return refresh;
   }
 }
