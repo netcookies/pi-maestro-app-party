@@ -430,7 +430,7 @@ export class HostController {
 
   private async publishDesktopSessionUpdated(target: DesktopPluginTarget, includeTimeline = false): Promise<SessionSnapshot | undefined> {
     try {
-      const snapshot = await this.sessionQueryService.snapshot(target);
+      const snapshot = await this.sessionQueryService.snapshot(target, includeTimeline);
       if (!snapshot.ok || !snapshot.value || !this.sessionDirectory.resolve(target)) return undefined;
       this.emitToListeners(this.eventLog.record({
         type: "session_updated",
@@ -878,11 +878,11 @@ export class HostController {
     if (!entry) throw new Error("target_unavailable");
     if (operation.kind === "load_more_history") {
       const result = await this.sessionQueryService.history(operation.target, operation.count);
-      return result.value ?? { items: [], hasMore: false, totalEntries: 0, historyAvailable: false };
+      return result.ok ? result.value : result;
     }
     if (operation.kind === "search_history") {
       if (!entry.sessionFile) return { matches: [], totalEntries: 0, historyAvailable: false };
-      return searchInJsonl(entry.sessionFile, operation.keyword, operation.maxResults);
+      return searchInJsonl(entry.sessionFile, operation.keyword, operation.maxResults, entry.kind === "history" ? entry.identity : undefined);
     }
     if (entry.kind !== "desktop") throw new Error("target_unavailable");
     if (operation.kind === "list_models" || operation.kind === "list_skills") {

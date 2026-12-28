@@ -146,6 +146,16 @@ describe("Mobile recovery coordinator", () => {
     client.dispose();
   });
 
+  it("keeps connection generations distinct when switching clients", () => {
+    const socket = new FakeSocket();
+    const client = connectedClient(socket);
+    const recovery = createMobileRecovery(client, { initialGeneration: 9 });
+    expect(recovery.generation).toBe(9);
+    socket.close();
+    expect(recovery.generation).toBe(10);
+    client.dispose();
+  });
+
   it("resets generation and drops old recovery state on disconnect", async () => {
     const socket = new FakeSocket();
     const client = connectedClient(socket);
@@ -185,6 +195,81 @@ describe("Mobile recovery coordinator", () => {
     expect(recovery.getWatermarks(target)).toMatchObject({ wireSeq: 7 });
     client.dispose();
   });
+  it.each([true, false])("shares the current startup page with the UI and negotiates scopes (host=%s)", async (supported) => {
+    const socket = new FakeSocket();
+    const client = createMobileClient({ url: "ws://host/ws", wsFactory: () => socket });
+    const recovery = createMobileRecovery(client, { currentSessionsOnly: true });
+    client.connect();
+    socket.open();
+    expect(JSON.parse(socket.sent[0]!).capabilities).toContain("session_list_scope");
+    socket.receive({ type: "protocol_ready", protocolVersion: 2, hostVersion: "1", capabilities: supported ? ["session_list_scope"] : [], revision: 1 });
+    const current = client.listHostSessions({ limit: 100, scope: "current" });
+    const monitor = client.listHostSessions({ limit: 100, scope: "monitor" });
+    const filtered = client.listHostSessions({ limit: 100, scope: "current", query: "abc" });
+    const calls = socket.sent.map((s) => JSON.parse(s)).filter((s) => s.type === "list_host_sessions");
+    expect(calls).toHaveLength(3);
+    expect(calls.map((s) => s.scope)).toEqual(supported ? ["current", "monitor", "current"] : [undefined, undefined, undefined]);
+    expect(calls[1].includeMonitor).toBe(supported ? undefined : true);
+    expect(calls[2].query).toBe("abc");
+    for (const call of calls) socket.receive({ type: "command_result", in_reply_to: call.id, ok: true, status: "observed", revision: 1, result: { sessions: [], observedAt: "now" } });
+    await Promise.all([current, monitor, filtered]);
+    recovery.dispose(); client.dispose();
+  });
+
+  it.each([true, false])("rediscovers only an exact persisted target after a Host restart (match=%s)", async (match) => {
+    const socket = new FakeSocket();
+    const client = connectedClient(socket);
+    const recovery = createMobileRecovery(client);
+    const history = { ...target, endpointId: "history", processGeneration: "persisted" };
+    const request = recovery.recoverSession(history).catch((error: Error) => error);
+    const command = JSON.parse(socket.sent.at(-1)!);
+    socket.receive({ type: "command_result", in_reply_to: command.id, ok: false, status: "unknown", revision: 1, error: { code: "target_unavailable" } });
+    await new Promise((resolve) => setImmediate(resolve));
+    const lookup = JSON.parse(socket.sent.at(-1)!);
+    expect(lookup).toMatchObject({ type: "list_host_sessions", cwd: "/work", query: "s1" });
+    expect(lookup.scope).toBeUndefined();
+    socket.receive({ type: "command_result", in_reply_to: lookup.id, ok: true, status: "observed", revision: 2, result: { sessions: [{ sessionId: "s1", endpointId: "history", target: match ? history : { ...history, normalizedCwd: "/other" } }], observedAt: "now" } });
+    await new Promise((resolve) => setImmediate(resolve));
+    if (match) {
+      expect(JSON.parse(socket.sent.at(-1)!)).toMatchObject({ type: "get_snapshot", target: history });
+      respondSnapshot(socket, snapshot(1, 5));
+      await expect(request).resolves.toMatchObject({ status: "applied" });
+    } else {
+      expect(socket.sent.filter((s) => JSON.parse(s).type === "get_snapshot")).toHaveLength(1);
+      await expect(request).resolves.toMatchObject({ code: "target_unavailable" });
+    }
+    recovery.dispose(); client.dispose();
+  });
+
+  it("rebases changed history using an exact snapshot, not an old-page prepend", async () => {
+    const socket = new FakeSocket();
+    const client = connectedClient(socket);
+    const recovery = createMobileRecovery(client);
+    const page = recovery.loadMoreHistory(target, 5);
+    const command = JSON.parse(socket.sent.at(-1)!);
+    expect(command).toMatchObject({ type: "load_more_history", target, count: 5 });
+    socket.receive({ type: "command_result", in_reply_to: command.id, ok: false, status: "failed", revision: 2, error: { code: "history_changed" } });
+    await Promise.resolve();
+    expect(JSON.parse(socket.sent.at(-1)!)).toMatchObject({ type: "get_snapshot", target });
+    respondSnapshot(socket, { ...snapshot(0, 42), hasMoreHistory: false });
+    await expect(page).resolves.toBeNull();
+    expect(recovery.getWatermarks(target)).toMatchObject({ wireSeq: 41 });
+    recovery.dispose(); client.dispose();
+  });
+
+  it("joins a reconnect snapshot instead of issuing a second detail request", async () => {
+    const socket = new FakeSocket();
+    const client = connectedClient(socket);
+    const recovery = createMobileRecovery(client);
+    const first = recovery.recoverSession(target);
+    const detail = recovery.recoverSession(target, { joinPending: true });
+    expect(socket.sent.filter((s) => JSON.parse(s).type === "get_snapshot")).toHaveLength(1);
+    respondSnapshot(socket, snapshot(1, 3));
+    await expect(detail).resolves.toMatchObject({ status: "applied" });
+    await expect(first).resolves.toMatchObject({ status: "applied" });
+    recovery.dispose(); client.dispose();
+  });
+
   it("refreshes typed bootstrap projections and does not emit synthetic seq events", async () => {
     const socket = new FakeSocket();
     const client = connectedClient(socket);

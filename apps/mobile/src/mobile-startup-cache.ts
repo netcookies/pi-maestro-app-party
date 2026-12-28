@@ -102,20 +102,26 @@ export async function saveStartupSnapshot(snapshot: StartupSnapshot, storage: Sn
   }
 }
 
-export async function updateStartupSnapshot(
+// 启动时多个并行查询写同一键，串行合并以免较晚返回的投影覆盖会话首屏。
+let pendingWrite = Promise.resolve();
+
+export function updateStartupSnapshot(
   identity: StartupCacheIdentity,
   patch: Omit<Partial<StartupSnapshot>, "schemaVersion" | "identity" | "savedAt">,
   storage: SnapshotStorage = defaultStorage,
   now = Date.now(),
 ): Promise<void> {
-  const current = await loadStartupSnapshot(identity, storage, now);
-  await saveStartupSnapshot({
-    schemaVersion: MOBILE_STARTUP_CACHE_SCHEMA_VERSION,
-    identity,
-    savedAt: now,
-    ...(current ?? {}),
-    ...patch,
-  }, storage);
+  pendingWrite = pendingWrite.then(async () => {
+    const current = await loadStartupSnapshot(identity, storage, now);
+    await saveStartupSnapshot({
+      ...current,
+      ...patch,
+      schemaVersion: MOBILE_STARTUP_CACHE_SCHEMA_VERSION,
+      identity,
+      savedAt: now,
+    }, storage);
+  });
+  return pendingWrite;
 }
 
 export function usageEntriesForSnapshot(usage: Map<string, SessionUsageSummary>, targets: Map<string, SessionTargetIdentity>) {

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -100,6 +100,53 @@ describe("SessionCommandService", () => {
 });
 
 describe("SessionQueryService", () => {
+  it("serves current and monitor pages independently of the history catalog", async () => {
+    const directory = new SessionDirectory();
+    for (let i = 0; i < 5000; i++) {
+      directory.registerHistoryTarget({ sessionId: `h${i}`, endpointId: "history", normalizedCwd: "/app", processGeneration: "persisted" }, `/app/${i}.jsonl`);
+    }
+    const source = { listSessions: vi.fn(async () => { throw new Error("history offline"); }) };
+    const current = directory.registerDesktopTarget({ sessionId: "current", endpointId: "e", normalizedCwd: "/app", processGeneration: "1" }, ["prompt"]);
+    const monitors = Array.from({ length: 3 }, (_, i) => directory.registerDesktopTarget({ ...current, sessionId: `monitor-${i}` }, ["abort"]));
+    const windows = [...monitors, { ...current, sessionId: "sleeping" }].map((target, i) => ({
+      sessionId: target.sessionId, endpointId: target.endpointId, target, cwd: "/app", name: target.sessionId,
+      runtimeStatus: i < 3 ? "idle" as const : "sleeping" as const,
+      identity: { workspaceId: "ws", ownerId: "o", ownerNonce: "n", endpointId: target.endpointId },
+      status: "idle" as const, lifecycle: "settled" as const, workStatus: "idle" as const,
+      todos: [], attention: [], facets: [],
+      presentation: {
+        role: i < 3 ? "monitor" as const : "session" as const,
+        visibility: i < 3 ? "monitor_tab" as const : "session_list" as const,
+        control: { mode: "readonly" as const, canPrompt: false, canSteer: false, canFollowUp: false, canAbort: false, canAnswerAsk: false },
+        revision: 1,
+      },
+    }));
+    const service = new SessionQueryService(source, directory, undefined, Date.now, async () => ({ windows, observedAt: new Date().toISOString() }));
+    const page = await service.list({ scope: "current", limit: 30 });
+    expect(page.sessions.map((item) => item.id).sort()).toEqual(["current", "sleeping"]);
+    expect(page.sessions.find((item) => item.id === "sleeping")?.presentation?.control.mode).toBe("readonly");
+    expect(await service.list({ scope: "monitor", limit: 100 })).toMatchObject({ total: 3, hasMore: false });
+    expect(source.listSessions).not.toHaveBeenCalled();
+    await expect(service.list()).rejects.toThrow("history offline");
+  });
+
+  it("keeps history scoped, prunes deleted records and does not revise unchanged registrations", async () => {
+    const directory = new SessionDirectory();
+    const records = [{ id: "same", cwd: "/one", path: "/one/s.jsonl", firstMessage: "private one" }];
+    const service = new SessionQueryService({ listSessions: async (cwd) => cwd === "/one" ? records : [] }, directory);
+    const first = await service.list({ cwd: "/one" });
+    const history = first.sessions[0]!.target!;
+    const revision = directory.revision;
+    await service.list({ cwd: "/one" });
+    expect(directory.revision).toBe(revision);
+    const live = directory.registerDesktopTarget({ sessionId: "same", endpointId: "other", normalizedCwd: "/two", processGeneration: "2" }, ["prompt"]);
+    expect((await service.list({ cwd: "/two" })).sessions).toMatchObject([{ target: live, title: "two" }]);
+    expect((await service.list({ cwd: "/one" })).sessions).toMatchObject([{ target: history, title: "private one" }]);
+    records.length = 0;
+    await service.list({ cwd: "/one" });
+    expect(directory.resolve(history)).toBeUndefined();
+    expect(directory.resolve(live, "prompt")).toBeDefined();
+  });
   it("does not infer Monitor placement from a session ID alone", async () => {
     const directory = new SessionDirectory();
     const source = {
@@ -563,6 +610,20 @@ describe("SessionQueryService", () => {
     await expect(service.list({ sessionIds: ["old"], limit: 1 })).rejects.toThrow("cannot be combined");
   });
 
+  it("keeps current pages stable for readerless targets when the clock advances", async () => {
+    const directory = new SessionDirectory();
+    for (const sessionId of ["beta", "Alpha", "charlie"]) {
+      directory.registerDesktopTarget({ sessionId, normalizedCwd: "/app", processGeneration: "1", endpointId: "e" }, ["prompt"]);
+    }
+    let now = 1_730_000_000_000;
+    const service = new SessionQueryService({ listSessions: async () => [] }, directory, undefined, () => now++);
+    const first = await service.list({ scope: "current", limit: 1 });
+    const second = await service.list({ scope: "current", limit: 1, cursor: first.nextCursor });
+    const third = await service.list({ scope: "current", limit: 1, cursor: second.nextCursor });
+    expect([first, second, third].flatMap((page) => page.sessions.map((s) => s.id)).sort()).toEqual(["Alpha", "beta", "charlie"]);
+    expect(third.hasMore).toBe(false);
+  });
+
   it("paginates sibling Desktop endpoints without collapsing them by sessionId", async () => {
     const directory = new SessionDirectory();
     const first: SessionTargetIdentity = { sessionId: "same", endpointId: "endpoint-a", normalizedCwd: "/work/app", processGeneration: "generation-a" };
@@ -585,14 +646,15 @@ describe("SessionQueryService", () => {
 
   it.each([false, true])("loads history pages before the visible tail (snapshotFirst=%s)", async (snapshotFirst) => {
     const directory = new SessionDirectory();
-    const temporaryDirectory = await mkdtemp(join(tmpdir(), "session-query-history-"));
+    const temporaryDirectory = await realpath(await mkdtemp(join(tmpdir(), "session-query-history-")));
     try {
       const sessionFile = join(temporaryDirectory, "session.jsonl");
       const messages = Array.from({ length: 250 }, (_, index) => JSON.stringify({
         type: "message",
         message: { role: "user", content: `message-${index}`, timestamp: 1_760_000_000_000 + index },
       }));
-      await writeFile(sessionFile, `${messages.join("\n")}\n`);
+      const header = JSON.stringify({ type: "session", id: "history-pagination", cwd: "/work/app", timestamp: new Date().toISOString() });
+      await writeFile(sessionFile, `${header}\n${messages.join("\n")}\n`);
 
       const target: SessionTargetIdentity = {
         sessionId: "history-pagination",
@@ -617,6 +679,28 @@ describe("SessionQueryService", () => {
       expect(second.value?.hasMore).toBe(true);
     } finally {
       await rm(temporaryDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a saved boundary after file replacement until a new snapshot is accepted", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "session-swap-")));
+    try {
+      const header = JSON.stringify({ type: "session", id: "history", cwd: root, timestamp: new Date().toISOString() });
+      const write = (size: number) => writeFile(join(root, "s.jsonl"), `${header}\n` + Array.from({ length: size }, (_, i) =>
+        JSON.stringify({ type: "message", message: { role: "user", content: String(i) } })).join("\n") + "\n");
+      const directory = new SessionDirectory();
+      const target = directory.registerHistoryTarget({ sessionId: "history", normalizedCwd: root, endpointId: "history", processGeneration: "persisted" }, join(root, "s.jsonl"));
+      const service = new SessionQueryService({ listSessions: async () => [] }, directory);
+      await write(250);
+      await service.snapshot(target);
+      await write(100);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await expect(service.history(target, 10)).resolves.toMatchObject({ ok: false, error: { code: "history_changed" } });
+      }
+      await service.snapshot(target);
+      expect((await service.history(target, 10)).value?.items[0]?.text).toBe("10");
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 

@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { replayTailFromJsonl, replayPageFromJsonl, replayPageBeforeJsonl } from "../src/jsonl-pager.js";
-import { invalidateIndex } from "../src/jsonl-index.js";
 
 function msg(role: string, content: string, ts = 1756800000000, extra: Record<string, unknown> = {}) {
   return JSON.stringify({
@@ -21,7 +20,6 @@ describe("jsonl-pager", () => {
     dir = join(tmpdir(), `jsonl-pager-${randomUUID()}`);
     await mkdir(dir, { recursive: true });
     path = join(dir, "session.jsonl");
-    invalidateIndex(path);
   });
 
   afterEach(async () => {
@@ -185,13 +183,13 @@ describe("jsonl-pager", () => {
     expect(page.hasMore).toBe(true);
   });
 
-  it("H8: indexed page path returns same results as full scan across repeated pages", async () => {
-    // 200 条 user：先 tail 50，再连续翻 3 页，索引路径与全量扫描结果必须一致
+  it("preserves order and coverage across repeated indexed pages", async () => {
+    // 200 条 user：先 tail 50，再连续翻 3 页
     const lines: string[] = [];
     for (let i = 0; i < 200; i++) lines.push(msg("user", `u${i}`));
     await writeLines(lines);
 
-    // 全量扫描基准（先建基准再清缓存，让后续页走索引路径）
+    // 首次访问建立索引；后续页保持同一文件内的消息顺序。
     const tail = await replayTailFromJsonl(path, 50);
     expect(tail.items[0].text).toBe("u150");
     let cursor = tail.cursor;
@@ -216,14 +214,14 @@ describe("jsonl-pager", () => {
     expect(new Set(collected).size).toBe(200);
   });
 
-  it("H8: index invalidation on append — new pages reflect new file", async () => {
+  it("extends the index on append — new pages reflect new file", async () => {
     const lines: string[] = [];
     for (let i = 0; i < 30; i++) lines.push(msg("user", `u${i}`));
     await writeLines(lines);
     const first = await replayTailFromJsonl(path, 10);
     expect(first.totalEntries).toBe(30);
 
-    // Pi 追加写入 → size/mtime 变化 → 索引自动重建
+    // Pi 追加写入 → 仅从旧文件末尾补索引
     const { appendFile } = await import("node:fs/promises");
     await appendFile(path, [msg("user", "u30"), msg("user", "u31")].join("\n") + "\n");
     const second = await replayTailFromJsonl(path, 10);
@@ -250,10 +248,9 @@ describe("jsonl-pager oversized-line carry bound", () => {
       const tail = msg("user", "after-marker");
       expect(huge.length).toBeGreaterThan(4 * MB); // 确实越过 MAX_LINE_BYTES
       await writeFile(p, `${header}\n${huge}\n${tail}\n`);
-      invalidateIndex(p);
 
       const page = await replayTailFromJsonl(p, 100);
-      // 巨行被整行丢弃：不计入 totalEntries，也不进 ring（无占位 null）
+      // 巨行被整行丢弃：不计入 totalEntries（无占位序号）
       expect(page.totalEntries).toBe(1);
       // 关键：截断不能污染后续解析（skipToNewline 只丢该行的尾巴）
       expect(page.items.map((i) => i.text).join("|")).toContain("after-marker");

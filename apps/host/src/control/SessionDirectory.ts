@@ -63,6 +63,7 @@ function presentationForTarget(
 
 export class SessionDirectory {
   private readonly targets = new Map<string, SessionDirectoryTarget>();
+  private readonly historyTargets = new Map<string, SessionDirectoryTarget>();
   private _revision = 0;
 
   get revision(): number {
@@ -106,6 +107,8 @@ export class SessionDirectory {
   }
 
   registerHistoryTarget(identity: SessionTargetIdentity, sessionFile: string): SessionTargetIdentity {
+    const existing = this.historyTargets.get(keyOf(identity));
+    if (existing?.sessionFile === sessionFile) return identity;
     this.register({
       identity: { ...identity, normalizedCwd: normalize(identity.normalizedCwd) },
       kind: "history",
@@ -115,6 +118,14 @@ export class SessionDirectory {
       presentation: presentationForTarget("history", [], this._revision + 1),
     });
     return identity;
+  }
+
+  pruneHistory(cwd: string, sessionIds: ReadonlySet<string>): void {
+    for (const [key, target] of this.historyTargets) {
+      if (target.identity.normalizedCwd !== cwd || sessionIds.has(target.identity.sessionId)) continue;
+      this.historyTargets.delete(key);
+      this._revision++;
+    }
   }
 
   updateDesktopModel(identity: SessionTargetIdentity, model?: DesktopPluginModel): boolean {
@@ -195,7 +206,8 @@ export class SessionDirectory {
     const normalizedIdentity = { ...target.identity, normalizedCwd: normalize(target.identity.normalizedCwd) };
     const capabilities = [...target.capabilities];
     const presentation = target.presentation ?? presentationForTarget(target.kind, capabilities, this._revision + 1);
-    this.targets.set(keyOf(normalizedIdentity), {
+    const entries = target.kind === "history" ? this.historyTargets : this.targets;
+    entries.set(keyOf(normalizedIdentity), {
       ...target,
       identity: normalizedIdentity,
       capabilities,
@@ -205,19 +217,22 @@ export class SessionDirectory {
   }
 
   unregister(identity: SessionTargetIdentity): boolean {
-    const removed = this.targets.delete(keyOf({ ...identity, normalizedCwd: normalize(identity.normalizedCwd) }));
+    const key = keyOf({ ...identity, normalizedCwd: normalize(identity.normalizedCwd) });
+    const removed = this.targets.delete(key) || this.historyTargets.delete(key);
     if (removed) this._revision += 1;
     return removed;
   }
 
   resolve(identity: SessionTargetIdentity, capability?: SessionControlCapability): SessionDirectoryTarget | undefined {
-    const target = this.targets.get(keyOf({ ...identity, normalizedCwd: normalize(identity.normalizedCwd) }));
+    const key = keyOf({ ...identity, normalizedCwd: normalize(identity.normalizedCwd) });
+    const target = this.targets.get(key) ?? this.historyTargets.get(key);
     if (!target) return undefined;
     if (capability && !target.capabilities.includes(capability)) return undefined;
     return target;
   }
 
-  list(): SessionDirectoryTarget[] {
-    return [...this.targets.values()].map((target) => ({ ...target, capabilities: [...target.capabilities] }));
+  list(kind?: "desktop"): SessionDirectoryTarget[] {
+    const targets = kind === "desktop" ? [...this.targets.values()] : [...this.targets.values(), ...this.historyTargets.values()];
+    return targets.map((target) => ({ ...target, capabilities: [...target.capabilities] }));
   }
 }

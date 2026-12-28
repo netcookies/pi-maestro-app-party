@@ -162,6 +162,10 @@ describe("protocol", () => {
     };
     expect(isClientCommand(command)).toBe(true);
     expect(isClientCommand({ type: "list_host_sessions", includeMonitor: "yes" })).toBe(false);
+    expect(isClientCommand({ type: "list_host_sessions", scope: "current" })).toBe(true);
+    expect(isClientCommand({ type: "list_host_sessions", scope: "monitor" })).toBe(true);
+    expect(isClientCommand({ type: "list_host_sessions", scope: "arbitrary" })).toBe(false);
+    expect(isClientCommand({ type: "list_host_sessions", scope: "current", includeMonitor: true })).toBe(false);
     expect(isClientCommand({ type: "get_monitor_state" })).toBe(true);
   });
 

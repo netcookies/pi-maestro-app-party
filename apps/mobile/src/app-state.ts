@@ -46,6 +46,9 @@ export interface AppState {
   hostStatusMeta: HostStatusMeta | null;
   sessions: Map<string, SessionState>;
   hostSessionList: HostSessionList | null;
+  hostSessionListFresh: boolean;
+  /** 只有当前连接接受的完整快照才能建立详情页边界；单条推送不代表历史已加载。 */
+  sessionHistory: Map<string, { target: SessionTargetIdentity; hasMore: boolean }>;
   /** Exact target currently loaded for each session screen. */
   activeSessionTargets: Map<string, string>;
   /** Targeted session projections retained separately so sibling endpoints cannot overwrite each other. */
@@ -83,6 +86,8 @@ export function createInitialState(): AppState {
     hostStatusMeta: null,
     sessions: new Map(),
     hostSessionList: null,
+    hostSessionListFresh: false,
+    sessionHistory: new Map(),
     activeSessionTargets: new Map(),
     targetedSessions: new Map(),
     sessionSummaryPatches: new Map(),
@@ -123,6 +128,7 @@ export interface InternalEvent {
 export interface SnapshotLoadEvent {
   type: "__snapshot_load";
   session: SessionState;
+  hasMoreHistory?: boolean;
   items: TimelineItem[];
   /** Accepted by the SDK; retained temporarily for local action compatibility. */
   seq?: number;
@@ -134,6 +140,7 @@ export interface SnapshotLoadEvent {
 export interface HistoryPrependEvent {
   type: "__history_prepend";
   sessionId: string;
+  hasMore?: boolean;
   items: TimelineItem[];
   seq: number;
   target?: SessionTargetIdentity;
@@ -214,6 +221,7 @@ export interface ExecutionProjectionSnapshotEvent {
 export interface HostSessionListLoadEvent {
   type: "__host_session_list_load";
   list: HostSessionList;
+  cached?: boolean;
   connectionGeneration: number;
 }
 
@@ -326,8 +334,10 @@ export function reduceEvent(state: AppState, event: AppAction, deps: AppStateDep
   }
   if (event.type === "__host_session_list_load") {
     if (event.connectionGeneration !== state.connectionGeneration) return state;
+    if (event.cached) return state.hostSessionListFresh ? state : { ...state, hostSessionList: event.list };
     const sessions = new Map<string, SessionState>();
-    const targetedSessions = new Map<string, SessionState>();
+    // 当前页不包含历史和 Monitor。晚到的列表不能清掉已打开详情的完整快照。
+    const targetedSessions = new Map([...state.targetedSessions].filter(([key]) => state.sessionHistory.has(key)));
     const activeSessionTargets = new Map<string, string>();
     const hostSessionUsage = new Map<string, SessionUsageSummary>();
     const preferredTargetBySession = new Map<string, string>();
@@ -352,7 +362,8 @@ export function reduceEvent(state: AppState, event: AppAction, deps: AppStateDep
           || summary.target.endpointId !== summary.endpointId
           || (summary.targetKey !== undefined && summary.targetKey !== sessionTargetKey(summary.target))) continue;
         const key = sessionTargetKey(summary.target);
-        targetedSessions.set(key, session);
+        const detail = targetedSessions.get(key);
+        targetedSessions.set(key, detail ? { ...detail, ...session } : session);
         if (summary.usage && summary.usage.totalTokens > 0) {
           hostSessionUsage.set(key, {
             sessionId: summary.sessionId,
@@ -394,7 +405,7 @@ export function reduceEvent(state: AppState, event: AppAction, deps: AppStateDep
         sessions.set(summary.sessionId, session);
       }
     }
-    return { ...state, sessions, targetedSessions, activeSessionTargets, hostSessionUsage, hostSessionList: event.list };
+    return { ...state, sessions, targetedSessions, activeSessionTargets, hostSessionUsage, hostSessionList: event.list, hostSessionListFresh: true };
   }
 
   if (event.type === "__snapshot_load") {
@@ -405,8 +416,10 @@ export function reduceEvent(state: AppState, event: AppAction, deps: AppStateDep
     const activeSessionTargets = new Map(state.activeSessionTargets);
     const timelines = new Map(state.timelines);
     const targetedTimelines = new Map(state.targetedTimelines);
+    const sessionHistory = new Map(state.sessionHistory);
     const items = event.items.length > 0 ? event.items : [];
-    if (targetKey) {
+    if (targetKey && event.target) {
+      sessionHistory.set(targetKey, { target: event.target, hasMore: event.hasMoreHistory ?? true });
       targetedSessions.set(targetKey, event.session);
       activeSessionTargets.set(event.session.id, targetKey);
       targetedTimelines.set(targetKey, items);
@@ -420,6 +433,7 @@ export function reduceEvent(state: AppState, event: AppAction, deps: AppStateDep
       targetedSessions,
       timelines,
       targetedTimelines,
+      sessionHistory,
       sessionAlerts: targetKey
         ? new Map([...state.sessionAlerts].filter(([key]) => key !== targetKey))
         : state.sessionAlerts,
@@ -467,7 +481,11 @@ export function reduceEvent(state: AppState, event: AppAction, deps: AppStateDep
     if (key) {
       const targetedTimelines = new Map(state.targetedTimelines);
       targetedTimelines.set(key, [...fresh, ...existing]);
-      return { ...state, targetedTimelines };
+      const current = state.sessionHistory.get(key);
+      if (!current || event.hasMore === undefined) return { ...state, targetedTimelines };
+      const sessionHistory = new Map(state.sessionHistory);
+      sessionHistory.set(key, { ...current, hasMore: event.hasMore });
+      return { ...state, targetedTimelines, sessionHistory };
     }
     const timelines = new Map(state.timelines);
     timelines.set(event.sessionId, [...fresh, ...existing]);
@@ -562,6 +580,7 @@ export function reduceEvent(state: AppState, event: AppAction, deps: AppStateDep
       if (!currentSession) return nextState;
 
       const session: SessionState = { ...currentSession };
+      if (patch.reset && patch.runtimeStatus === "sleeping") delete session.presentation;
       if (patch.runtimeStatus !== undefined) {
         session.runState = patch.runtimeStatus === "running" ? "streaming" : "idle";
       }
@@ -652,7 +671,11 @@ export function reduceEvent(state: AppState, event: AppAction, deps: AppStateDep
         targetedTimelines.set(key, event.items);
         const sessionAlerts = new Map(state.sessionAlerts);
         sessionAlerts.delete(key);
-        return { ...state, targetedTimelines, sessionAlerts };
+        // 重放替换了尾页，旧的「已到顶」结论已失效；未打开的目标仍须完成首次恢复。
+        const sessionHistory = new Map(state.sessionHistory);
+        const current = sessionHistory.get(key);
+        if (current) sessionHistory.set(key, { ...current, hasMore: true });
+        return { ...state, targetedTimelines, sessionAlerts, sessionHistory };
       }
       const timelines = new Map(state.timelines);
       timelines.set(event.sessionId, event.items);

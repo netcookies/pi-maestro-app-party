@@ -21,7 +21,7 @@ import {
   type ExecutionProjection,
   type DesktopPlanResponse,
 } from "@maestro-mobile/shared";
-import { HostClient, CommandFailedError, createMobileRecovery, type ConnectionState, type RecoveryCoordinator, PlanRefineTracker, type PlanRefineState } from "@maestro-mobile/mobile-sdk";
+import { HostClient, CommandFailedError, createMobileRecovery, type ConnectionState, type HostSessionListOptions, type RecoveryCoordinator, PlanRefineTracker, type PlanRefineState } from "@maestro-mobile/mobile-sdk";
 import type { MobilePlanRefineAction, HerdrRuntime } from "@maestro-mobile/mobile-sdk/protocol";
 import { beginGracePeriod, endGracePeriod, isAndroidRuntime, isIosRuntime, startBackgroundService, stopBackgroundService } from "./background-runtime";
 import { getConfig } from "./config";
@@ -62,13 +62,13 @@ export interface HostStoreValue {
   disconnect(): void;
   activate(): void;
 
-  listHostSessions(options?: { cwd?: string; limit?: number; cursor?: string; query?: string; includeMonitor?: boolean; sessionIds?: string[]; latestForCwds?: string[] }): Promise<HostSessionList>;
+  listHostSessions(options?: HostSessionListOptions): Promise<HostSessionList>;
   refreshMaestroState(): Promise<MaestroState | null>;
   refreshMonitor(): Promise<MonitorState>;
   refreshExecutionProjections(): Promise<ExecutionProjection[]>;
   loadSessionHistory(sessionId: string, targetKey?: string, options?: { signal?: AbortSignal }): Promise<void>;
   selectSessionTarget(sessionId: string | null, targetKey?: string): void;
-  loadMoreHistory(sessionId: string, targetKey: string, count?: number): Promise<{ items: TimelineItem[]; hasMore: boolean; totalEntries: number }>;
+  loadMoreHistory(sessionId: string, targetKey: string, count?: number): Promise<{ items: TimelineItem[]; hasMore: boolean; totalEntries: number } | null>;
   controlGoal(sessionId: string, targetKey: string, action: "pause" | "resume"): Promise<unknown>;
   searchHistory(sessionId: string, keyword: string, maxResults?: number, previewLength?: number): Promise<{ matches: { index: number; text: string; kind: string }[]; totalEntries: number }>;
   listModels(sessionId: string): Promise<{ id: string; provider: string; name: string; reasoning: boolean; vision: boolean }[]>;
@@ -155,7 +155,7 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
   const [hostUrl, setHostUrl] = useState<string>("");
   const [token, setToken] = useState<string | undefined>(undefined);
   // P2-2：重连前记录的活动会话，重连成功后自动补拉 snapshot，避免断线期间消息永久丢失
-  const activeSessionRef = useRef<string | null>(null);
+  const activeSessionRef = useRef<SessionTargetIdentity | null>(null);
   /** Current active exact target for each session id; sibling targets are retained by target key. */
   const sessionTargetsRef = useRef(new Map<string, SessionTargetIdentity>());
   const activeTargetKeysRef = useRef(new Map<string, string>());
@@ -288,14 +288,17 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
   const connect = useCallback((url: string, tok?: string) => {
     clearBufferedEvents();
     requestFlightsRef.current.clear();
+    const initialGeneration = Math.max(stateRef.current.connectionGeneration, recoveryRef.current?.generation ?? 0) + 1;
     recoveryRef.current?.dispose();
     clientRef.current?.close();
+    activeSessionRef.current = null;
     sessionTargetsRef.current.clear();
     activeTargetKeysRef.current.clear();
     refineTargetRef.current = undefined;
     setRefineTarget(undefined);
     refineTrackerRef.current?.reset();
     setRefineState({ kind: "idle" });
+    dispatch({ type: "__connection_reset", connectionGeneration: initialGeneration });
     setHostUrl(url);
     setToken(tok);
     const client = new HostClient({
@@ -339,6 +342,8 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
     });
     clientRef.current = client;
     recoveryRef.current = createMobileRecovery(client, {
+      initialGeneration,
+      currentSessionsOnly: true,
       onUpdate: (update) => {
         if (update.type === "reset") clearBufferedEvents();
         projectRecoveryUpdate(update, { dispatch, flushPendingEvents, clearPendingEvents: clearBufferedEvents, dispatchBuffered, sessionTargets: sessionTargetsRef.current });
@@ -432,31 +437,32 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
       if (url) {
         const identity = startupCacheIdentity(url, tok.trim() || undefined);
         const cached = await loadStartupSnapshot(identity);
+        if (clientRef.current) return;
+        connect(url, tok.trim() || undefined);
         if (cached?.sessions) {
           dispatch({
             type: "__host_session_list_load",
             list: { ...cached.sessions, sessions: filterSessionsByVisibility(cached.sessions.sessions, "session_list") },
-            connectionGeneration: stateRef.current.connectionGeneration,
+            connectionGeneration: recoveryRef.current!.generation,
+            cached: true,
           });
         }
         if (cached?.maestro) dispatch({ type: "maestro_state", state: cached.maestro, seq: 0 });
-        connect(url, tok.trim() || undefined);
       }
     })();
   }, [connect]);
 
-  const listHostSessions = useCallback(async (options: { cwd?: string; limit?: number; cursor?: string; query?: string; includeMonitor?: boolean; sessionIds?: string[]; latestForCwds?: string[] } = {}): Promise<HostSessionList> => {
+  const listHostSessions = useCallback(async (options: HostSessionListOptions = {}): Promise<HostSessionList> => {
     const requestGeneration = stateRef.current.connectionGeneration;
     const requestClient = getClient();
     const requestKey = stableRequestKey("list_host_sessions", {
       generation: requestGeneration,
       options,
     });
-    const result = await singleFlight(requestFlightsRef.current, requestKey, () => requestClient.sendCommand({ type: "list_host_sessions", ...options }));
+    const list = await singleFlight(requestFlightsRef.current, requestKey, () => requestClient.listHostSessions(options));
     if (requestClient !== clientRef.current || requestGeneration !== stateRef.current.connectionGeneration) {
       throw new Error("Host connection changed while loading sessions");
     }
-    const list = result as HostSessionList;
     if (!list || !Array.isArray(list.sessions) || typeof list.observedAt !== "string") {
       throw new Error("Invalid session list response");
     }
@@ -476,9 +482,13 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
       const key = session.targetKey ?? sessionTargetKey(session.target);
       sessionTargetsRef.current.set(key, session.target);
     }
-    const visibleList = { ...list, sessions: filterSessionsByVisibility(list.sessions, options.includeMonitor ? "monitor_tab" : "session_list") };
-    if (options.limit === 100 && !options.cwd && !options.cursor && !options.query && !options.includeMonitor && !options.sessionIds && !options.latestForCwds) {
-      void updateStartupSnapshot(startupCacheIdentity(hostUrl, token), { sessions: list });
+    const monitor = options.scope === "monitor" || options.includeMonitor;
+    const visibleList = { ...list, sessions: filterSessionsByVisibility(list.sessions, monitor ? "monitor_tab" : "session_list") };
+    if (options.scope === "current" && options.limit === 100 && !options.cwd && !options.cursor && !options.query && !options.sessionIds && !options.latestForCwds) {
+      if (!stateRef.current.hostSessionListFresh) {
+        dispatch({ type: "__host_session_list_load", list: visibleList, connectionGeneration: requestGeneration });
+      }
+      void updateStartupSnapshot(startupCacheIdentity(hostUrl, token), { sessions: visibleList });
     }
     return visibleList;
   }, [getClient, hostUrl, token]);
@@ -649,36 +659,40 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
   }, [getClient, targetOptions]);
 
   const loadSessionHistory = useCallback(async (sessionId: string, targetKey?: string, options?: { signal?: AbortSignal }): Promise<void> => {
-    const target = targetForSession(sessionId, targetKey);
+    // 重连时只允许已选的四元组加入 SDK 正在恢复的快照，不能由 sessionId 猜测目标。
+    const previous = activeSessionRef.current;
+    const target = targetForSession(sessionId, targetKey) ?? (previous && previous.sessionId === sessionId
+      && sessionTargetKey(previous) === targetKey ? previous : undefined);
     if (!target) {
       const error = new Error(`Exact session target is required for ${sessionId}`);
       dispatch({ type: "__local_error", message: error.message });
       throw error;
     }
     if (targetKey) activeTargetKeysRef.current.set(sessionId, targetKey);
-    activeSessionRef.current = sessionId;
+    activeSessionRef.current = target;
     const recovery = recoveryRef.current;
     if (!recovery) throw new Error("Recovery coordinator not initialized");
     recovery.setActiveTarget(target);
-    await recovery.recoverSession(target, options);
+    await recovery.recoverSession(target, { ...options, joinPending: true });
   }, [targetForSession]);
 
   const selectSessionTarget = useCallback((sessionId: string | null, targetKey?: string) => {
     if (sessionId && targetKey) activeTargetKeysRef.current.set(sessionId, targetKey);
-    activeSessionRef.current = sessionId;
-    recoveryRef.current?.setActiveTarget(sessionId ? targetForSession(sessionId, targetKey) ?? null : null);
+    const target = sessionId ? targetForSession(sessionId, targetKey) ?? null : null;
+    activeSessionRef.current = target;
+    recoveryRef.current?.setActiveTarget(target);
   }, [targetForSession]);
 
-  const loadMoreHistory = useCallback(async (sessionId: string, targetKey: string, count?: number): Promise<{ items: TimelineItem[]; hasMore: boolean; totalEntries: number }> => {
+  const loadMoreHistory = useCallback(async (sessionId: string, targetKey: string, count?: number) => {
     const target = targetForSession(sessionId, targetKey);
-    if (!target) throw new Error(`Exact session target is required for ${sessionId} (${targetKey})`);
-    const result = await getClient().sendCommand({ type: "load_more_history", sessionId, target, count });
-    const r = result as { items: TimelineItem[]; hasMore: boolean; totalEntries: number };
-    if (r.items?.length > 0) {
-      dispatch({ type: "__history_prepend", sessionId, items: r.items, seq: 0, target });
-    }
-    return r;
-  }, [getClient, dispatch, targetForSession]);
+    const recovery = recoveryRef.current;
+    if (!target || !recovery) throw new Error(`Exact session target is required for ${sessionId} (${targetKey})`);
+    const generation = recovery.generation;
+    const page = await recovery.loadMoreHistory(target, count);
+    if (!page || recovery !== recoveryRef.current || generation !== recovery.generation) return null;
+    dispatch({ type: "__history_prepend", sessionId, items: page.items, hasMore: page.hasMore, seq: 0, target });
+    return page;
+  }, [targetForSession]);
 
   const controlGoal = useCallback(async (sessionId: string, targetKey: string, action: "pause" | "resume") => {
     const target = targetForSession(sessionId, targetKey);

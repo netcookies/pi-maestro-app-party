@@ -287,6 +287,36 @@ describe("MobileHostServer", () => {
     }
   });
 
+  it.each([true, false])("negotiates scoped session pages over WS (client=%s)", async (supported) => {
+    const hello = protocolHello();
+    const target = ctx.controller.directory.registerDesktopTarget({
+      sessionId: "scoped-current", endpointId: "live", normalizedCwd: ctx.tmpDir, processGeneration: "1",
+    }, ["prompt"]);
+    const query = vi.spyOn(ctx.controller.application, "query");
+    const { ws, frame } = await exchangeHello(ctx.url, supported
+      ? { ...hello, capabilities: [...hello.capabilities, "session_list_scope"] } : hello);
+    try {
+      expect(frame.capabilities).toContain("session_list_scope");
+      const result = await new Promise<Record<string, unknown>>((resolve, reject) => {
+        ws.on("message", (data) => {
+          const response = JSON.parse(data.toString());
+          if (response.in_reply_to === "scoped") resolve(response);
+        });
+        ws.once("error", reject);
+        ws.send(JSON.stringify({ type: "list_host_sessions", id: "scoped", scope: "current", cwd: ctx.tmpDir, limit: 30 }));
+      });
+      if (supported) {
+        expect(result).toMatchObject({ ok: true, result: { sessions: [{ target }], total: 1 } });
+        expect(query).toHaveBeenCalledWith({ kind: "session_list", options: { scope: "current", cwd: ctx.tmpDir, limit: 30 } });
+      } else {
+        expect(result).toMatchObject({ ok: false, error: { code: "capability_mismatch" } });
+        expect(query).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "session_list" }));
+      }
+    } finally {
+      ws.close();
+    }
+  });
+
   it("forwards includeMonitor through the client command to the session query", async () => {
     const query = vi.spyOn(ctx.controller.application, "query");
     const ws = await connectV2(ctx.url);

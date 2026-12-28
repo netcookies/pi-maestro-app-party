@@ -86,6 +86,23 @@ describe("HostController", () => {
     expect(controller.directory.resolve(exact)).not.toHaveProperty("runner");
   });
 
+  it("does not reset the history boundary on a thinking metadata update", async () => {
+    const sessionFile = join(tmpDir, "metadata.jsonl");
+    const lines = Array.from({ length: 200 }, (_, i) => JSON.stringify({ type: "message", message: { role: "user", content: String(i) } }));
+    await writeFile(sessionFile, `${lines.join("\n")}\n`);
+    const exact = target();
+    controller.desktopPlugins.register({ target: exact, sessionFile, capabilities: ["set_thinking"], transport: transport() });
+    controller.registerDesktopTarget(exact);
+    await controller.application.query({ kind: "session_snapshot", target: exact });
+    const page = () => controller.application.sessionOperation({ kind: "load_more_history", target: exact, count: 1 });
+    await expect(page()).resolves.toMatchObject({ items: [{ text: "119" }] });
+    controller.syncDesktopThinking(exact, "high");
+    await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({
+      type: "session_updated", session: expect.objectContaining({ thinkingLevel: "high" }),
+    })));
+    await expect(page()).resolves.toMatchObject({ items: [{ text: "118" }] });
+  });
+
   it("emits agent_settled when a projected Desktop target transitions from running to idle", async () => {
     const exact = target("settled", "endpoint-a", "generation-a");
     const registration = (runtimeStatus: "running" | "idle") => ({

@@ -100,24 +100,10 @@ export default function SessionScreen() {
   const followUpNoticeTargetKey = id && selectedTargetKey ? JSON.stringify([id, selectedTargetKey]) : undefined;
   const followUpNoticeTargetKeyRef = useRef(followUpNoticeTargetKey);
   followUpNoticeTargetKeyRef.current = followUpNoticeTargetKey;
+  const history = selectedTargetKey ? state.sessionHistory.get(selectedTargetKey) : undefined;
   const targetProjectionReady = Boolean(selectedTargetKey && state.targetedSessions.has(selectedTargetKey));
-  const fallbackSession = id ? state.sessions.get(id) : undefined;
-  const targetedFallback = id
-    ? Array.from(state.targetedSessions.values()).find((s) => s.id === id)
-    : undefined;
-  const listFallback = id
-    ? state.hostSessionList?.sessions.find((s) => s.sessionId === id)
-    : undefined;
-  const session = targetProjectionReady
-    ? state.targetedSessions.get(selectedTargetKey!)
-    : (fallbackSession ?? targetedFallback);
-
-  const resolvedModel =
-    session?.model ??
-    paramModel ??
-    fallbackSession?.model ??
-    targetedFallback?.model ??
-    listFallback?.model;
+  const session = selectedTargetKey ? state.targetedSessions.get(selectedTargetKey) : id ? state.sessions.get(id) : undefined;
+  const resolvedModel = session?.model ?? paramModel;
 
   const [floatingToolbarCollapsed, setFloatingToolbarCollapsed] = useState(false);
   const [executionOperationError, setExecutionOperationError] = useState<string | null>(null);
@@ -286,6 +272,7 @@ export default function SessionScreen() {
   }, [id]);
 
   const openModelPicker = () => {
+    if (control?.mode !== "desktop_plugin") return;
     const curId = modelIdOf(session?.model) ?? currentModelId ?? "";
     router.push({
       pathname: "/model-select",
@@ -297,13 +284,15 @@ export default function SessionScreen() {
     });
   };
 
-  const openThinkingPicker = () => setActionSheetType("think");
+  const openThinkingPicker = () => {
+    if (control?.mode === "desktop_plugin") setActionSheetType("think");
+  };
   const openPlanPicker = () => setActionSheetType("plan");
   // Compact 由 Desktop TUI 自己控制；Host 不再提供进程内 session 控制入口。
 
   // 技能请求必须跟随协议连接状态重试；冷启动时的一次失败不能永久留下空抽屉。
   useEffect(() => {
-    if (!id || !isConnected) return;
+    if (!id || !isConnected || !history || history.target.endpointId === "history") return;
     let active = true;
     void listSkills(id)
       .then((skills) => {
@@ -315,7 +304,7 @@ export default function SessionScreen() {
     return () => {
       active = false;
     };
-  }, [id, isConnected, listSkills]);
+  }, [id, isConnected, history?.target, listSkills]);
   const draftTargetKeyRef = useRef(selectedTargetKey ?? targetKey ?? "unresolved");
   if (selectedTargetKey || targetKey) draftTargetKeyRef.current = selectedTargetKey ?? targetKey!;
   const draftScope = useMemo(() => draftScopeKey(hostUrl, id ?? "", draftTargetKeyRef.current), [hostUrl, id, selectedTargetKey, targetKey]);
@@ -330,7 +319,8 @@ export default function SessionScreen() {
   const historyRequestKey = `${id ?? ""}:${selectedTargetKey ?? targetKey ?? ""}:${state.connectionGeneration}`;
   const historyStartedRef = useRef("");
   const [loadingMore, setLoadingMore] = useState(false);
-  const [hasMore, setHasMore] = useState(true);
+  const hasMore = history?.hasMore ?? false;
+  const [failedPageKey, setFailedPageKey] = useState<string>();
   const listRef = useRef<FlatList<ListRow>>(null);
   // 是否跟随底部（新消息到达时自动滚到底）。用户向上滚动后置 false。
   const stickToBottom = useRef(true);
@@ -422,14 +412,21 @@ export default function SessionScreen() {
   };
 
   const styles = useMemo(() => makeStyles(theme), [theme]);
-  const timeline = selectedTargetKey
-    ? (state.targetedTimelines.get(selectedTargetKey) ?? [])
-    : [];
   const detailHydrated = isSessionDetailHydrated({
     targetKey: selectedTargetKey,
     targetProjectionReady,
-    hasTimelineSnapshot: Boolean(selectedTargetKey && state.targetedTimelines.has(selectedTargetKey)),
+    hasTimelineSnapshot: Boolean(history),
   });
+  const lastVisible = useRef<{ host: string; key: string; items: TimelineItem[] } | null>(null);
+  const liveTimeline = selectedTargetKey ? state.targetedTimelines.get(selectedTargetKey) : undefined;
+  useEffect(() => {
+    if (detailHydrated && selectedTargetKey && liveTimeline) {
+      lastVisible.current = { host: hostUrl, key: selectedTargetKey, items: liveTimeline };
+    } else if (connectionState === "disconnected") lastVisible.current = null;
+  }, [detailHydrated, selectedTargetKey, liveTimeline, hostUrl, connectionState]);
+  const cached = !detailHydrated && connectionState === "reconnecting" && lastVisible.current?.host === hostUrl
+    && lastVisible.current.key === selectedTargetKey ? lastVisible.current.items : undefined;
+  const timeline = cached ?? liveTimeline ?? [];
 
   useEffect(() => {
     followUpNoticeGeneration.current += 1;
@@ -449,10 +446,9 @@ export default function SessionScreen() {
   }, [id, selectedTargetKey, selectSessionTarget]);
 
   // 只有 exact target 已解析后才允许请求该 target 的历史；解析期间保持 loading，不能用旧 target 或 session 级 timeline 兜底。
-  const shouldLoadHistory = Boolean(id && selectedTargetKey)
-    && !state.targetedTimelines.has(selectedTargetKey ?? "");
+  const shouldLoadHistory = !detailHydrated;
   useEffect(() => {
-    if (!id || !selectedTargetKey) {
+    if (!isConnected || !id || !selectedTargetKey) {
       historyStartedRef.current = "";
       setHistoryState("idle");
       return;
@@ -474,14 +470,14 @@ export default function SessionScreen() {
       controller.abort();
       if (historyStartedRef.current === historyRequestKey) historyStartedRef.current = "";
     };
-  }, [historyRequestKey, historyRetry, id, loadSessionHistory, selectedTargetKey, shouldLoadHistory]);
+  }, [historyRequestKey, historyRetry, id, isConnected, loadSessionHistory, selectedTargetKey, shouldLoadHistory]);
 
   const timelineRows = useMemo(() => buildTimelineRows(timeline), [timeline]);
-  const interactionReady = isConnected
-    && detailHydrated;
+  const statusPatch = selectedTargetKey ? state.sessionSummaryPatches.get(selectedTargetKey)?.patch : undefined;
+  const interactionReady = isConnected && detailHydrated && !(statusPatch?.reset && statusPatch.runtimeStatus === "sleeping");
   const renderedRows = useMemo<ListRow[]>(
-    () => detailHydrated ? (hasMore ? [{ type: "load_more", id: LOAD_MORE_ID }, ...timelineRows] : timelineRows) : [],
-    [detailHydrated, hasMore, timelineRows],
+    () => detailHydrated || cached ? (hasMore ? [{ type: "load_more", id: LOAD_MORE_ID }, ...timelineRows] : timelineRows) : [],
+    [cached, detailHydrated, hasMore, timelineRows],
   );
   const [dismissedAskIds, setDismissedAskIds] = useState<Set<string>>(new Set());
 
@@ -608,7 +604,7 @@ export default function SessionScreen() {
     }
   }, [state.planRequests, refiningPlan, id, refineState, refineTarget, selectedTargetKey]);
 
-  const control = session?.presentation?.control;
+  const control = interactionReady ? session?.presentation?.control : undefined;
   const canPrompt = control?.canPrompt === true;
   const canFollowUp = control?.canFollowUp === true;
   const canAbort = control?.canAbort === true;
@@ -680,11 +676,7 @@ export default function SessionScreen() {
   const composerEnabled = (canPrompt || (session?.runState === "streaming" && canFollowUp)) && interactionReady;
 
   // ── Herdr：本 Host 启动的会话可结束；历史会话可恢复 ─────────────────────
-  const sessionSummary = useMemo(() => {
-    const list = state.hostSessionList?.sessions ?? [];
-    return list.find((entry) => entry.sessionId === id) ?? null;
-  }, [state.hostSessionList, id]);
-  const isHistorySession = sessionSummary?.target?.endpointId === "history";
+  const isHistorySession = history?.target.endpointId === "history";
 
   useEffect(() => {
     if (!supportsHerdrSessionClose) return;
@@ -707,29 +699,24 @@ export default function SessionScreen() {
     })();
   }, [getHerdrSettings, supportsHerdrSessionClose]);
 
-  // 归属判断：直接比对 Host freshly-fetched launchedSpaces（不依赖可能尚未刷新的 hostSessionList 缓存）。
-  // 只要本页面会话 id 存在于 Host 登记项中，即确认为本 Host 经 Herdr 启动的会话。
-  const ownedRecord = herdrLaunch.launchedSpaces.find((entry) => entry.sessionId === id);
-  const isOwnedHerdrSession = Boolean(id && ownedRecord);
+  const isOwnedHerdrSession = Boolean(history && herdrLaunch.launchedSpaces.some((entry) =>
+    entry.sessionId === history.target.sessionId && entry.endpointId === history.target.endpointId
+    && entry.cwd === history.target.normalizedCwd && entry.processGeneration === history.target.processGeneration));
 
   const canCloseHerdrSession = supportsHerdrSessionClose
     && herdrLaunch.herdrAvailable
-    && isConnected
+    && interactionReady
     && !isHistorySession
     && isOwnedHerdrSession;
 
   const resumeEnabled = herdrLaunch.settings?.resumeHistory === true
-    && isHistorySession
-    && typeof sessionSummary?.path === "string"
-    && sessionSummary.path.length > 0
+    && interactionReady && isHistorySession
+    && Boolean(session?.sessionFile)
     && resumeState !== "launching";
 
   const handleCloseHerdrSession = useCallback(async () => {
-    // 优先使用 Host freshly-fetched 登记项中记录的完整 exact target
-    const target = ownedRecord?.sessionId && ownedRecord.endpointId && ownedRecord.processGeneration
-      ? { sessionId: ownedRecord.sessionId, endpointId: ownedRecord.endpointId, normalizedCwd: ownedRecord.cwd, processGeneration: ownedRecord.processGeneration }
-      : sessionSummary?.target;
-    if (!id || !target) { setCloseMessage(t.herdrNotOwned); return; }
+    const target = history?.target;
+    if (!canCloseHerdrSession || !id || !target) { setCloseMessage(t.herdrNotOwned); return; }
     setCloseConfirmOpen(false);
     setCloseMessage(null);
     try {
@@ -746,13 +733,13 @@ export default function SessionScreen() {
     } catch {
       setCloseMessage(t.herdrFailed);
     }
-  }, [ownedRecord, sessionSummary, closeHerdrSession, id, router, t]);
+  }, [canCloseHerdrSession, history, closeHerdrSession, id, router, t]);
 
   const handleResumeSession = useCallback(async () => {
-    if (!sessionSummary?.path || !sessionSummary.cwd) return;
+    if (!resumeEnabled || !session?.sessionFile || !session.cwd) return;
     setResumeState("launching");
     try {
-      const outcome = await launchPiSession(sessionSummary.cwd, undefined, { resumeSessionRef: sessionSummary.path });
+      const outcome = await launchPiSession(session.cwd, undefined, { resumeSessionRef: session.sessionFile });
       const data = (outcome as { result?: { status?: string } }).result ?? (outcome as { status?: string });
       if (data.status === "ready") {
         setResumeState("idle");
@@ -763,7 +750,7 @@ export default function SessionScreen() {
     } catch {
       setResumeState("failed");
     }
-  }, [sessionSummary, launchPiSession, router]);
+  }, [resumeEnabled, session, launchPiSession, router]);
 
   // 活跃工作态感知：从用户发送消息开始，贯穿思考（thinking）、工具执行（tool）、模型流式输出，直到完整任务终结
   const [isTurnWorking, setIsTurnWorking] = useState(false);
@@ -909,18 +896,18 @@ export default function SessionScreen() {
     if (Date.now() < loadCooldownUntil.current) return; // 冷却中跳过
     loadCooldownUntil.current = Date.now() + cfg.loadCooldownMs;
     setLoadingMore(true);
+    setFailedPageKey(undefined);
     try {
       const targetKeyForRequest = selectedTargetKey;
       const r = await loadMoreHistory(id, targetKeyForRequest, cfg.historyPageSize);
-      if (targetKeyForRequest !== selectedTargetKeyRef.current) return;
-      setHasMore(r.hasMore);
+      if (!r || targetKeyForRequest !== selectedTargetKeyRef.current) return;
       // 仅当确实返回了新 items 才 arm 锚点恢复
       // （loading 指示器高度变化也会触发 onContentSizeChange，必须排除）
       if (r.items && r.items.length > 0) {
         pendingOffsetRestore.current = true;
       }
     } catch {
-      // 失败静默
+      if (selectedTargetKeyRef.current === selectedTargetKey) setFailedPageKey(historyRequestKey);
     } finally {
       setLoadingMore(false);
     }
@@ -935,7 +922,7 @@ export default function SessionScreen() {
             <ActivityIndicator size="small" color={theme.accent} />
           ) : (
             <TouchableOpacity onPress={() => void handleLoadMore()} style={styles.loadMoreBtn}>
-              <Text style={[styles.loadMoreText, { color: theme.accent }]}>⬆ 加载更早消息</Text>
+              <Text style={[styles.loadMoreText, { color: theme.accent }]}>{failedPageKey === historyRequestKey ? t.retrySessionDetail : t.loadEarlierMessages}</Text>
             </TouchableOpacity>
           )}
         </View>
@@ -1312,7 +1299,7 @@ export default function SessionScreen() {
           }
 
           // 顶部懒加载：接近顶部且有更多时拉取更早历史（带冷却防连环）
-          if (!programmaticScrollActive.current && y < cfg.loadMoreThreshold && hasMore && !loadingMore && Date.now() >= loadCooldownUntil.current) {
+          if (!programmaticScrollActive.current && failedPageKey !== historyRequestKey && y < cfg.loadMoreThreshold && hasMore && !loadingMore && Date.now() >= loadCooldownUntil.current) {
             void handleLoadMore();
           }
         }}
@@ -1939,7 +1926,7 @@ export default function SessionScreen() {
                     { borderColor: thinkLevel === lvl ? theme.accent : theme.border, backgroundColor: theme.inputBg },
                   ]}
                   onPress={async () => {
-                    if (!id) return;
+                    if (!id || control?.mode !== "desktop_plugin") return;
                     const result = await setThinking(id, lvl);
                     if (!result.ok) return;
                     // 不把请求值写入显示状态；等待 session_updated 的 Pi 实际值（包括 clamp）。

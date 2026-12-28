@@ -14,14 +14,16 @@ export interface RecoveryProjectionAdapter {
 export function projectRecoveryUpdate(update: RecoveryUpdate, adapter: RecoveryProjectionAdapter): void {
   if (update.type === "reset") {
     adapter.clearPendingEvents();
+    adapter.sessionTargets.clear();
     adapter.dispatch({ type: "__connection_reset", connectionGeneration: update.generation });
   } else if (update.type === "event") {
     adapter.dispatchBuffered(update.event);
   } else if (update.type === "snapshot") {
     adapter.flushPendingEvents();
+    adapter.sessionTargets.set(sessionTargetKey(update.target), update.target);
     adapter.dispatch({
       type: "__snapshot_transaction",
-      snapshot: { type: "__snapshot_load", session: update.snapshot.session, items: update.snapshot.timeline, target: update.target },
+      snapshot: { type: "__snapshot_load", session: update.snapshot.session, items: update.snapshot.timeline, target: update.target, hasMoreHistory: update.snapshot.hasMoreHistory },
       events: update.replayedEvents,
     });
   } else if (update.type === "bootstrap") {

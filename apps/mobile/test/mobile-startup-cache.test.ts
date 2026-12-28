@@ -5,6 +5,7 @@ import {
   SESSION_SNAPSHOT_TTL_MS,
   loadStartupSnapshot,
   readStartupSnapshot,
+  updateStartupSnapshot,
   saveStartupSnapshot,
   startupCacheIdentity,
   type SnapshotStorage,
@@ -47,6 +48,18 @@ describe("mobile startup cache", () => {
     expect(sessionStale?.stale).toBe(true);
     const fresh = readStartupSnapshot(JSON.stringify(snapshot), identity, snapshot.savedAt + Math.min(SESSION_SNAPSHOT_TTL_MS, MONITOR_SNAPSHOT_TTL_MS) - 1);
     expect(fresh?.stale).toBe(false);
+  });
+
+  it("keeps the current page when concurrent startup projections finish together", async () => {
+    const store = storage();
+    await Promise.all([
+      updateStartupSnapshot(identity, { sessions: snapshot.sessions }, store, 1_001),
+      updateStartupSnapshot(identity, { maestro: null }, store, 1_002),
+      updateStartupSnapshot(identity, { executionProjections: [] }, store, 1_003),
+    ]);
+    expect(await loadStartupSnapshot(identity, store, 1_004)).toMatchObject({
+      sessions: snapshot.sessions, maestro: null, executionProjections: [], savedAt: 1_003,
+    });
   });
 
   it("round-trips through the storage adapter without leaking the token", async () => {

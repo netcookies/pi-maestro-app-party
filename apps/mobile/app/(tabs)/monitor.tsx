@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FlatList, StyleSheet, Text, View } from "react-native";
+import React, { useCallback, useMemo, useState } from "react";
+import { ActivityIndicator, FlatList, StyleSheet, Text, TouchableOpacity, View } from "react-native";
 import { useRouter } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useHost } from "../../src/store";
@@ -8,106 +8,38 @@ import { LineIcon } from "../../src/components/LineIcon";
 import { PulsingDot } from "../../src/components/PulsingDot";
 import { HostSessionCard } from "../../src/components/HostSessionCard";
 import { useI18n } from "../../src/i18n";
-import { sessionTargetKey, type HostSessionSummary } from "@maestro-mobile/shared";
+import type { HostSessionSummary } from "@maestro-mobile/shared";
 import { routeForOpenedSession, selectSessionTarget } from "../../src/session-navigation";
-import { filterSessionsByVisibility, mergeHostSessionPage, patchHostSessionSummary, removeHostSessionSummary, sessionRoleRevision } from "../../src/host-session-pagination";
-
-const PAGE_SIZE = 100;
+import { hostSessionRowKey, sessionRoleRevision, useHostSessionPages } from "../../src/host-session-pagination";
 
 export default function MonitorScreen({ active = true }: { active?: boolean }) {
   const router = useRouter();
-  const { state, isConnected, listHostSessions, loadSessionHistory } = useHost();
+  const { state, isConnected, listHostSessions } = useHost();
   const { theme } = useTheme();
   const { t } = useI18n();
-  const [sessions, setSessions] = useState<HostSessionSummary[]>([]);
-  const [opening, setOpening] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const refreshGenerationRef = useRef(0);
-  const summaryPatchesRef = useRef(state.sessionSummaryPatches);
-  summaryPatchesRef.current = state.sessionSummaryPatches;
+  const [openError, setOpenError] = useState<object>();
   const styles = useMemo(() => makeStyles(theme), [theme]);
-  const monitorRoleRevision = useMemo(
-    () => sessionRoleRevision(state.workspaceWindowProjections.values()),
-    [state.workspaceWindowProjections],
+  const roleRevision = useMemo(
+    () => state.executionProjectionsLoaded || state.workspaceWindowProjections.size
+      ? sessionRoleRevision(state.workspaceWindowProjections.values(), "monitor_tab") : undefined,
+    [state.executionProjectionsLoaded, state.workspaceWindowProjections],
   );
-  const monitorRoleRevisionRef = useRef(monitorRoleRevision);
-  monitorRoleRevisionRef.current = monitorRoleRevision;
+  const list = useHostSessionPages({
+    scope: "monitor", active, connected: isConnected, connectionGeneration: state.connectionGeneration,
+    patches: state.sessionSummaryPatches, roleRevision, listHostSessions,
+  });
+  const { sessions, canOpen, context, failed, loading, refreshing, loadingMore } = list;
+  const error = failed ? t.connectionError : openError === context ? `${t.openSessionDetail} · ${t.error}` : undefined;
 
-  const refresh = useCallback(async () => {
-    const generation = ++refreshGenerationRef.current;
-    if (!isConnected) {
-      setSessions([]);
-      setRefreshing(false);
-      return;
-    }
-    setRefreshing(true);
-    setError(null);
-    const roleRevision = monitorRoleRevisionRef.current;
+  const openSession = useCallback((session: HostSessionSummary) => {
+    if (!canOpen(session)) return;
     try {
-      let response = await listHostSessions({ limit: PAGE_SIZE, includeMonitor: true });
-      let summaries = response.sessions;
-      const seenCursors = new Set<string>();
-      while (response.hasMore) {
-        const cursor = response.nextCursor;
-        if (!cursor || seenCursors.has(cursor)) throw new Error("monitor_session_pagination_stalled");
-        seenCursors.add(cursor);
-        response = await listHostSessions({ limit: PAGE_SIZE, cursor, includeMonitor: true });
-        summaries = mergeHostSessionPage(summaries, response, false).sessions;
-      }
-      let monitorSessions = filterSessionsByVisibility(summaries, "monitor_tab");
-      if (monitorSessions.some((session) => !session.target)) throw new Error("monitor_session_target_unavailable");
-      for (const update of summaryPatchesRef.current.values()) {
-        if (update.patch.reset && update.patch.runtimeStatus === "sleeping") {
-          monitorSessions = removeHostSessionSummary(monitorSessions, update.target);
-        } else {
-          monitorSessions = patchHostSessionSummary(monitorSessions, update.target, update.patch, update.revision);
-        }
-      }
-      if (refreshGenerationRef.current === generation && monitorRoleRevisionRef.current === roleRevision) setSessions(monitorSessions);
-    } catch (refreshError) {
-      if (refreshGenerationRef.current === generation && monitorRoleRevisionRef.current === roleRevision) setError(refreshError instanceof Error ? refreshError.message : String(refreshError));
-    } finally {
-      if (refreshGenerationRef.current === generation && monitorRoleRevisionRef.current === roleRevision) setRefreshing(false);
+      router.push(routeForOpenedSession(selectSessionTarget(session), "monitor"));
+      setOpenError(undefined);
+    } catch {
+      setOpenError(context);
     }
-  }, [isConnected, listHostSessions, monitorRoleRevision]);
-
-  const openSession = useCallback(async (session: HostSessionSummary) => {
-    if (opening) return;
-    const key = session.targetKey ?? (session.target ? sessionTargetKey(session.target) : session.id);
-    setOpening(key);
-    setError(null);
-    try {
-      const opened = selectSessionTarget(session);
-      await loadSessionHistory(opened.sessionId, opened.targetKey);
-      router.push(routeForOpenedSession(opened, "monitor"));
-    } catch (openError) {
-      setError(openError instanceof Error ? openError.message : String(openError));
-    } finally {
-      setOpening(null);
-    }
-  }, [loadSessionHistory, opening, router]);
-
-  useEffect(() => {
-    if (state.sessionSummaryPatches.size === 0) return;
-    setSessions((current) => {
-      let next = current;
-      for (const update of state.sessionSummaryPatches.values()) {
-        if (update.patch.reset && update.patch.runtimeStatus === "sleeping") {
-          const filtered = removeHostSessionSummary(next, update.target);
-          if (filtered.length !== next.length) next = filtered;
-          continue;
-        }
-        const patched = patchHostSessionSummary(next, update.target, update.patch, update.revision);
-        if (patched.some((session, index) => session !== next[index])) next = patched;
-      }
-      return next === current ? current : next;
-    });
-  }, [state.sessionSummaryPatches]);
-
-  useEffect(() => {
-    if (active) void refresh();
-  }, [active, isConnected, monitorRoleRevision, refresh]);
+  }, [canOpen, context, router]);
 
   return (
     <View style={[styles.container, { backgroundColor: theme.bg }]}>
@@ -130,29 +62,39 @@ export default function MonitorScreen({ active = true }: { active?: boolean }) {
           </View>
         </SafeAreaView>
       </View>
-      {sessions.length === 0 ? (
-        <View style={styles.empty}>
-          <LineIcon name="eye" size={26} color={theme.dim} />
-          <Text style={[styles.emptyTitle, { color: theme.muted }]}>{error ?? t.noMonitorSessions}</Text>
-          <Text style={[styles.emptyText, { color: theme.dim }]}>{t.noMonitorSessionsDesc}</Text>
+      {error ? (
+        <View style={styles.errorPanel}>
+          <Text style={[styles.errorText, { color: theme.error }]}>{error}</Text>
+          <TouchableOpacity accessibilityRole="button" onPress={() => {
+            setOpenError(undefined);
+            if (failed) void list.retry();
+          }}>
+            <Text style={{ color: theme.accent }}>{failed ? t.retry : t.close}</Text>
+          </TouchableOpacity>
         </View>
-      ) : (
-        <FlatList
-          data={sessions}
-          keyExtractor={(session) => session.targetKey ?? (session.target ? sessionTargetKey(session.target) : session.id)}
-          renderItem={({ item }) => (
-            <HostSessionCard
-              session={item}
-              opening={opening === (item.targetKey ?? (item.target ? sessionTargetKey(item.target) : item.id))}
-              onPress={() => void openSession(item)}
-            />
-          )}
-          contentContainerStyle={styles.list}
-          refreshing={refreshing}
-          onRefresh={() => void refresh()}
-          ListHeaderComponent={error ? <Text style={[styles.errorText, { color: theme.error }]}>{error}</Text> : null}
-        />
-      )}
+      ) : null}
+      <FlatList
+        data={sessions}
+        keyExtractor={hostSessionRowKey}
+        renderItem={({ item }) => <HostSessionCard session={item} opening={false} onPress={() => openSession(item)} />}
+        contentContainerStyle={[styles.list, sessions.length === 0 && styles.emptyList]}
+        refreshing={refreshing}
+        onRefresh={() => { setOpenError(undefined); void list.refresh(); }}
+        ListEmptyComponent={(
+          <View style={styles.empty}>
+            {loading || refreshing || loadingMore ? (
+              <><ActivityIndicator color={theme.accent} /><Text style={[styles.emptyText, { color: theme.dim }]}>{t.loadingSessions}</Text></>
+            ) : !error ? (
+              <>
+                <LineIcon name="eye" size={26} color={theme.dim} />
+                <Text style={[styles.emptyTitle, { color: theme.muted }]}>{t.noMonitorSessions}</Text>
+                <Text style={[styles.emptyText, { color: theme.dim }]}>{t.noMonitorSessionsDesc}</Text>
+              </>
+            ) : null}
+          </View>
+        )}
+        ListFooterComponent={sessions.length > 0 && loadingMore ? <ActivityIndicator color={theme.accent} /> : null}
+      />
     </View>
   );
 }
@@ -165,7 +107,9 @@ function makeStyles(theme: ReturnType<typeof useTheme>["theme"]) {
     title: { fontSize: 20, fontWeight: "700" },
     connection: { flexDirection: "row", alignItems: "center", gap: 6, borderWidth: 1, borderRadius: 14, paddingHorizontal: 10, paddingVertical: 4 },
     list: { padding: MIUIX_SPACE.lg, paddingBottom: 32 },
-    errorText: { paddingBottom: 10, fontSize: 11 },
+    emptyList: { flexGrow: 1 },
+    errorPanel: { padding: 12, alignItems: "center", gap: 6 },
+    errorText: { fontSize: 11, textAlign: "center" },
     empty: { flex: 1, alignItems: "center", justifyContent: "center", padding: 32, gap: 8 },
     emptyTitle: { fontSize: MIUIX_TYPE.body1, fontWeight: "700", marginTop: 8, textAlign: "center" },
     emptyText: { fontSize: MIUIX_TYPE.footnote1, textAlign: "center" },

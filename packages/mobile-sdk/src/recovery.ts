@@ -1,13 +1,14 @@
-import type { MobileClient } from "./client.js";
+import { CommandFailedError, type MobileClient } from "./client.js";
 import type {
   ExecutionProjection,
   HostEvent,
   HostSessionList,
   MaestroState,
   SessionSnapshot,
+  SessionHistoryPage,
   SessionTargetIdentity,
 } from "./protocol/index.js";
-import { isExecutionProjection, isSessionTargetIdentity, sessionTargetKey } from "./protocol/index.js";
+import { HISTORY_CHANGED, isExecutionProjection, isSessionTargetIdentity, sessionTargetKey } from "./protocol/index.js";
 
 const SNAPSHOT_OVERLAP_TYPES = new Set<HostEvent["type"]>([
   "session_updated", "timeline_item", "timeline_delta", "timeline_snapshot", "session_summary_updated",
@@ -15,7 +16,7 @@ const SNAPSHOT_OVERLAP_TYPES = new Set<HostEvent["type"]>([
 export const DEFAULT_RECOVERY_BUFFER_BYTES = 32 * 1024 * 1024;
 type RecoveryClient = Pick<MobileClient,
   "getSnapshot" | "getExecutionProjections" | "sendCommand" | "onEvent" | "onConnectionState" | "connectionState"
->;
+> & Partial<Pick<MobileClient, "listHostSessions">>;
 export type RecoveryBootstrapQuery = "execution_projections" | "maestro_state" | "host_sessions";
 export type RecoveryUpdate =
   | { type: "reset"; generation: number }
@@ -42,20 +43,24 @@ export class RecoveryBufferOverflowError extends Error {
 }
 export class RecoveryInvalidResponseError extends Error {
   readonly code = "recovery_invalid_response";
-  constructor(readonly query: "snapshot" | RecoveryBootstrapQuery) {
+  constructor(readonly query: "snapshot" | "history" | RecoveryBootstrapQuery) {
     super(`Invalid ${query} response`);
     this.name = "RecoveryInvalidResponseError";
   }
 }
 export interface RecoveryOptions {
+  initialGeneration?: number;
+  currentSessionsOnly?: boolean;
   onUpdate?: (update: RecoveryUpdate) => void;
   maxBufferedBytes?: number;
 }
 export interface RecoveryCoordinator {
   readonly generation: number;
   setActiveTarget(target: SessionTargetIdentity | null): void;
-  recoverSession(target: SessionTargetIdentity, options?: { signal?: AbortSignal }): Promise<RecoveryOutcome>;
+  recoverSession(target: SessionTargetIdentity, options?: { signal?: AbortSignal; joinPending?: boolean }): Promise<RecoveryOutcome>;
   /** Single-flight bootstrap and active-target recovery, also run after each handshake. Errors are updates. */
+  /** null 表示历史已重建，新的快照通过 onUpdate 原子替换，无旧页可追加。 */
+  loadMoreHistory(target: SessionTargetIdentity, count?: number): Promise<SessionHistoryPage | null>;
   refresh(): Promise<void>;
   resetConnection(): void;
   cancel(target: SessionTargetIdentity): void;
@@ -141,7 +146,7 @@ export function createMobileRecovery(client: RecoveryClient, options: RecoveryOp
   if (coordinators.has(client)) throw new Error("MobileClient already has a recovery coordinator");
   const maxBufferedBytes = options.maxBufferedBytes ?? DEFAULT_RECOVERY_BUFFER_BYTES;
   if (!Number.isSafeInteger(maxBufferedBytes) || maxBufferedBytes < 0) throw new RangeError("maxBufferedBytes must be a nonnegative safe integer");
-  let generation = 0;
+  let generation = options.initialGeneration ?? 0;
   let requestSeq = 0;
   let disposed = false;
   let wasConnected = client.connectionState === "connected";
@@ -245,12 +250,13 @@ export function createMobileRecovery(client: RecoveryClient, options: RecoveryOp
     flight.resolve(outcome);
     emit({ type: "snapshot", generation, requestGeneration: flight.requestGeneration, target: flight.target, snapshot: raw, replayedEvents });
   };
-  const recoverSession = (target: SessionTargetIdentity, requestOptions: { signal?: AbortSignal } = {}): Promise<RecoveryOutcome> => {
+  const recoverSession = (target: SessionTargetIdentity, requestOptions: { signal?: AbortSignal; joinPending?: boolean } = {}): Promise<RecoveryOutcome> => {
     if (!isSessionTargetIdentity(target)) return Promise.reject(new Error("Invalid session target"));
     if (disposed) return Promise.resolve({ status: "disposed", generation, requestGeneration: ++requestSeq });
     if (requestOptions.signal?.aborted) return Promise.resolve({ status: "cancelled", generation, requestGeneration: ++requestSeq });
     const key = sessionTargetKey(target);
     const previous = flights.get(key);
+    if (previous && requestOptions.joinPending) return previous.promise;
     const inherited = previous ? takeBuffer(previous) : [];
     if (previous) cancelFlight(previous, "superseded", false);
     let resolve!: Flight["resolve"];
@@ -269,7 +275,17 @@ export function createMobileRecovery(client: RecoveryClient, options: RecoveryOp
       signal.addEventListener("abort", abort, { once: true });
       flight.removeAbort = () => signal.removeEventListener("abort", abort);
     }
-    void client.getSnapshot(target.sessionId, flight.target, { signal: flight.controller.signal })
+    const getSnapshot = () => client.getSnapshot(target.sessionId, flight.target, { signal: flight.controller.signal });
+    void getSnapshot().catch(async (error: unknown) => {
+      // Host 重启后只恢复在线目录，需按原项目重新登记已选的只读历史，不能据 ID 接管同名窗口。
+      if (flight.settled || target.endpointId !== "history" || target.processGeneration !== "persisted"
+        || !(error instanceof CommandFailedError) || error.code !== "target_unavailable") throw error;
+      const list = await client.sendCommand({ type: "list_host_sessions", cwd: target.normalizedCwd, query: target.sessionId }, 30_000, flight.controller.signal);
+      if (flight.settled || !isSessionListResult(list) || !list.sessions.some((row) =>
+        row.sessionId === target.sessionId && row.endpointId === target.endpointId && isSessionTargetIdentity(row.target)
+        && sessionTargetKey(row.target) === key)) throw error;
+      return getSnapshot();
+    })
       .then((snapshot) => acceptSnapshot(flight, snapshot))
       .catch((error: unknown) => failFlight(flight, error instanceof Error ? error : new Error(String(error))));
     return promise;
@@ -309,7 +325,9 @@ export function createMobileRecovery(client: RecoveryClient, options: RecoveryOp
     const work = Promise.all([
       report("execution_projections", client.getExecutionProjections({ signal: controller.signal })),
       report("maestro_state", client.sendCommand({ type: "get_maestro_state" }, 30_000, controller.signal)),
-      report("host_sessions", client.sendCommand({ type: "list_host_sessions", limit: 100 }, 30_000, controller.signal)),
+      report("host_sessions", options.currentSessionsOnly && client.listHostSessions
+        ? client.listHostSessions({ scope: "current", limit: 100 }, controller.signal)
+        : client.sendCommand({ type: "list_host_sessions", limit: 100 }, 30_000, controller.signal)),
       active.catch(() => undefined),
     ]).then(() => undefined);
     const promise = work.finally(() => {
@@ -327,6 +345,22 @@ export function createMobileRecovery(client: RecoveryClient, options: RecoveryOp
     get generation() { return generation; },
     setActiveTarget(target) { activeTarget = target ? { ...target } : null; },
     recoverSession, refresh, resetConnection,
+    async loadMoreHistory(target, count) {
+      const requestedGeneration = generation;
+      try {
+        const page = await client.sendCommand({ type: "load_more_history", sessionId: target.sessionId, target, count });
+        if (disposed || generation !== requestedGeneration) throw new RecoveryCancelledError();
+        if (!isRecord(page) || !Array.isArray(page.items) || typeof page.hasMore !== "boolean" || !isNonNegativeInteger(page.totalEntries)) {
+          throw new RecoveryInvalidResponseError("history");
+        }
+        return { items: page.items, hasMore: page.hasMore, totalEntries: page.totalEntries };
+      } catch (error) {
+        if (disposed || generation !== requestedGeneration || !(error instanceof CommandFailedError) || error.code !== HISTORY_CHANGED) throw error;
+        const result = await recoverSession(target, { joinPending: true });
+        if (result.status !== "applied") throw new RecoveryCancelledError();
+        return null;
+      }
+    },
     cancel(target) { const flight = flights.get(sessionTargetKey(target)); if (flight) cancelFlight(flight, "cancelled", true); },
     onUpdate(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     getWatermarks(target) { return { ...watermarks.get(sessionTargetKey(target)) }; },

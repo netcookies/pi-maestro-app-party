@@ -1,14 +1,17 @@
-import { normalize } from "node:path";
-import type { HostSessionList, HostSessionSummary, JsonValue, MonitorState, OperationStatus, SessionPresentation, SessionRuntimeStatus, SessionSnapshot, TimelineItem } from "@maestro-mobile/shared";
+import { normalize, resolve } from "node:path";
+import type { HostSessionList, HostSessionListScope, HostSessionSummary, JsonValue, MonitorState, OperationStatus, SessionPresentation, SessionRuntimeStatus, SessionSnapshot, TimelineItem } from "@maestro-mobile/shared";
 import type { SessionDirectory, SessionDirectoryTarget, SessionTargetIdentity } from "../control/SessionDirectory.js";
+import { HISTORY_CHANGED, type SessionHistoryPage } from "@maestro-mobile/shared";
 import type { UsageTotals } from "../usage-reader.js";
 import { replayPageBeforeJsonl, replayTailFromJsonl } from "../jsonl-pager.js";
 
 export interface SessionListSource {
+  readonly projectRoot?: string;
   listSessions(cwd?: string): Promise<unknown[]>;
 }
 
 export interface SessionListOptions {
+  scope?: HostSessionListScope;
   cwd?: string;
   projectCwds?: string[];
   query?: string;
@@ -33,7 +36,7 @@ function asIso(value: unknown): string {
 }
 
 function summaryOf(record: Record<string, unknown>): HostSessionSummary {
-  const cwd = typeof record.cwd === "string" ? record.cwd : "";
+  const cwd = typeof record.cwd === "string" && record.cwd ? normalize(record.cwd) : "";
   const title = String(record.firstMessage ?? record.title ?? "");
   const path = String(record.path ?? record.sessionFile ?? "");
 
@@ -70,15 +73,16 @@ function listKey(session: HostSessionSummary): string {
   return session.targetKey ?? session.id;
 }
 
-function cursorFor(session: HostSessionSummary): string {
-  return Buffer.from(JSON.stringify({ updatedAt: session.updatedAt, id: listKey(session) }), "utf8").toString("base64url");
+function cursorFor(session: HostSessionSummary, asOf: string): string {
+  return Buffer.from(JSON.stringify({ updatedAt: session.updatedAt, id: listKey(session), asOf }), "utf8").toString("base64url");
 }
 
-function readCursor(cursor: string): { updatedAt: string; id: string } {
+function readCursor(cursor: string): { updatedAt: string; id: string; asOf?: string } {
   try {
-    const parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as { updatedAt?: unknown; id?: unknown };
+    const parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as { updatedAt?: unknown; id?: unknown; asOf?: unknown };
     if (typeof parsed.updatedAt !== "string" || typeof parsed.id !== "string") throw new Error("invalid cursor");
-    return { updatedAt: parsed.updatedAt, id: parsed.id };
+    if (parsed.asOf !== undefined && (typeof parsed.asOf !== "string" || !Number.isFinite(Date.parse(parsed.asOf)))) throw new Error("invalid cursor");
+    return { updatedAt: parsed.updatedAt, id: parsed.id, asOf: parsed.asOf };
   } catch {
     throw new Error("invalid cursor");
   }
@@ -155,7 +159,7 @@ function summaryForTarget(
 }
 
 export class SessionQueryService {
-  private readonly desktopHistory = new Map<string, { endEntryExclusive: number }>();
+  private readonly desktopHistory = new Map<string, { sessionFile: string; fileGeneration?: string; endEntryExclusive: number }>();
 
   constructor(
     private readonly source: SessionListSource,
@@ -179,13 +183,19 @@ export class SessionQueryService {
     if (options.limit !== undefined && (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 100)) {
       throw new Error("limit must be between 1 and 100");
     }
+    const cursor = options.cursor ? readCursor(options.cursor) : undefined;
     const projectCwds = options.projectCwds?.map((cwd) => normalize(cwd.trim())).filter(Boolean);
     const query = options.query?.trim().toLocaleLowerCase();
-    const records = await this.source.listSessions(options.cwd);
-    for (const record of records) {
-      const summary = summaryOf(record as Record<string, unknown>);
-      if (summary.target && summary.path) this.directory.registerHistoryTarget(summary.target, summary.path);
+    const records = options.scope ? [] : await this.source.listSessions(options.cwd);
+    const summaries = records.map((record) => summaryOf(record as Record<string, unknown>));
+    const catalogCwd = options.cwd ?? this.source.projectRoot;
+    const historyIds = new Set<string>();
+    for (const summary of summaries) {
+      if (!summary.target || !summary.path) continue;
+      this.directory.registerHistoryTarget(summary.target, summary.path);
+      historyIds.add(summary.sessionId);
     }
+    if (!options.scope && catalogCwd) this.directory.pruneHistory(resolve(catalogCwd), historyIds);
     const monitorWindows = this.monitorState ? (await this.monitorState()).windows : [];
     const windowsByTargetKey = new Map<string, typeof monitorWindows>();
     for (const window of monitorWindows) {
@@ -197,8 +207,15 @@ export class SessionQueryService {
       }
     }
     const observedAt = new Date(this.now()).toISOString();
-    const directoryTargets = this.directory.list();
-    const summaries = records.map((record) => summaryOf(record as Record<string, unknown>));
+    // 没有活动时间的窗口必须跨页共用同一个排序时间，否则每次翻页都会跑到游标之前。
+    const asOf = cursor?.asOf ?? observedAt;
+    const desktopTargets = this.directory.list("desktop");
+    const bySession = new Map<string, SessionDirectoryTarget[]>();
+    for (const target of desktopTargets) {
+      const group = bySession.get(target.identity.sessionId);
+      if (group) group.push(target);
+      else bySession.set(target.identity.sessionId, [target]);
+    }
 
     const knownSessionIds = new Set(summaries.map((session) => session.sessionId));
     for (const window of monitorWindows) {
@@ -214,46 +231,48 @@ export class SessionQueryService {
         path: "",
         title: window.name ?? window.sessionId,
         messageCount: 0,
-        updatedAt: observedAt,
+        updatedAt: asOf,
         presentation: window.presentation,
         ...(window.target ? { target: { ...window.target }, targetKey: targetIdentityKey(window.target) } : {}),
       });
     }
     const projectedTargetKeys = new Set<string>();
-    let sessions = summaries.flatMap((summary) => {
-      const matchingTargets = directoryTargets.filter((candidate) => candidate.identity.sessionId === summary.sessionId);
-      if (matchingTargets.length > 0) {
-        return matchingTargets.flatMap((target) => {
-          const targetKey = targetIdentityKey(target.identity);
-          if (projectedTargetKeys.has(targetKey)) return [];
-          projectedTargetKeys.add(targetKey);
-          const exactWindows = windowsByTargetKey.get(targetKey) ?? [];
-          const presentation = target.kind === "desktop" && exactWindows.length === 1
-            ? exactWindows[0]?.presentation : undefined;
-          return [summaryForTarget(target, this.directory.revision, observedAt, summary, presentation)];
-        });
+    let sessions: HostSessionSummary[] = [];
+    const projectDesktop = (target: SessionDirectoryTarget, base?: HostSessionSummary) => {
+      const key = targetIdentityKey(target.identity);
+      if (projectedTargetKeys.has(key)) return;
+      projectedTargetKeys.add(key);
+      const exactWindows = windowsByTargetKey.get(key);
+      const presentation = exactWindows?.length === 1 ? exactWindows[0]?.presentation : undefined;
+      sessions.push(summaryForTarget(target, this.directory.revision, asOf, base, presentation));
+    };
+    for (const summary of summaries) {
+      const targets = bySession.get(summary.sessionId);
+      if (targets) {
+        for (const target of targets) {
+          // 同一 ID 在不同项目/进程中可能复用，不能把别的窗口的标题或路径填给它。
+          if (summary.cwd !== target.identity.normalizedCwd) continue;
+          if (summary.path && target.sessionFile && summary.path !== target.sessionFile) continue;
+          if (summary.runtimeStatus !== "history" && summary.targetKey !== targetIdentityKey(target.identity)) continue;
+          projectDesktop(target, summary);
+        }
+      } else {
+        const target = this.targetFor?.(summary.sessionId);
+        if (target?.kind === "desktop") projectDesktop(target, target.identity.normalizedCwd === summary.cwd ? summary : undefined);
+        else if (!summary.path && summary.presentation?.visibility !== "monitor_tab") sessions.push(summary);
       }
-      const target = this.targetFor?.(summary.sessionId);
-      if (target) {
-        projectedTargetKeys.add(targetIdentityKey(target.identity));
-        const exactWindows = windowsByTargetKey.get(targetIdentityKey(target.identity)) ?? [];
-        const presentation = target.kind === "desktop" && exactWindows.length === 1
-          ? exactWindows[0]?.presentation : undefined;
-        return [summaryForTarget(target, this.directory.revision, observedAt, summary, presentation)];
-      }
-      return [summary];
-    });
-    for (const target of directoryTargets) {
-      const targetKey = targetIdentityKey(target.identity);
-      if (projectedTargetKeys.has(targetKey)) continue;
-      sessions.push(summaryForTarget(target, this.directory.revision, observedAt));
+      if (summary.path) sessions.push(summary);
     }
+    for (const target of desktopTargets) projectDesktop(target);
+    const cwd = options.cwd && resolve(options.cwd);
     sessions = sessions.filter((session) => {
-      const presentation = session.presentation ?? readonlyPresentation(this.directory.revision);
-      if (presentation.visibility === "monitor_tab"
-        && (!session.target || !directoryTargets.some((target) => target.kind === "desktop"
-          && targetIdentityKey(target.identity) === targetIdentityKey(session.target!)))) return false;
-      if (!options.includeMonitor && presentation.visibility === "monitor_tab") return false;
+      const visibility = session.presentation?.visibility ?? "session_list";
+      if (options.scope === "monitor") {
+        if (visibility !== "monitor_tab") return false;
+      } else if (options.scope === "current") {
+        if (visibility !== "session_list" || session.runtimeStatus === "history") return false;
+      } else if (!options.includeMonitor && visibility === "monitor_tab") return false;
+      if (cwd && session.cwd !== cwd) return false;
       if (projectCwds && !projectCwds.includes(session.cwd)) return false;
       if (!query) return true;
       return [session.id, session.cwd, session.title, session.name, session.model]
@@ -281,9 +300,8 @@ export class SessionQueryService {
     }
     const total = sessions.length;
     let start = 0;
-    if (options.cursor) {
-      const cursor = readCursor(options.cursor);
-      start = sessions.findIndex((session) => session.updatedAt < cursor.updatedAt || (session.updatedAt === cursor.updatedAt && listKey(session) < cursor.id));
+    if (cursor) {
+      start = sessions.findIndex((session) => session.updatedAt < cursor.updatedAt || (session.updatedAt === cursor.updatedAt && listKey(session).localeCompare(cursor.id) < 0));
       if (start < 0) start = sessions.length;
     }
     if (options.limit !== undefined) {
@@ -294,24 +312,28 @@ export class SessionQueryService {
         observedAt,
         hasMore: start + sessions.length < total,
         total,
-        ...(start + sessions.length < total && last ? { nextCursor: cursorFor(last) } : {}),
+        ...(start + sessions.length < total && last ? { nextCursor: cursorFor(last, asOf) } : {}),
       };
     }
     return { sessions: sessions.map((session) => this.withPresentation(session)), observedAt };
   }
 
-  async snapshot(target: SessionTargetIdentity): Promise<QueryResult<SessionSnapshot>> {
+  async snapshot(target: SessionTargetIdentity, includeTimeline = true): Promise<QueryResult<SessionSnapshot>> {
     const entry = this.directory.resolve(target);
     if (!entry) return { ok: false, status: "unknown", error: { code: "target_unavailable" }, revision: this.directory.revision };
     const runtimeStatus = runtimeStatusForTarget(entry);
     const updatedAt = entry.lastActivityAt ?? new Date(this.now()).toISOString();
     let timeline: TimelineItem[] = [];
     let hasMoreHistory = false;
-    if (entry.sessionFile) {
-      const page = await replayTailFromJsonl(entry.sessionFile, 80);
+    if (includeTimeline && entry.sessionFile) {
+      const page = await replayTailFromJsonl(entry.sessionFile, 80, entry.kind === "history" ? entry.identity : undefined);
       timeline = page.items;
       hasMoreHistory = page.hasMore;
+      if (this.directory.resolve(target)?.sessionFile !== entry.sessionFile) {
+        return { ok: false, status: "unknown", error: { code: "target_unavailable" }, revision: this.directory.revision };
+      }
       this.desktopHistory.set(targetIdentityKey(entry.identity), {
+        sessionFile: entry.sessionFile, fileGeneration: page.fileGeneration,
         endEntryExclusive: page.totalEntries - page.cursor,
       });
     }
@@ -340,22 +362,27 @@ export class SessionQueryService {
     };
   }
 
-  async history(target: SessionTargetIdentity, count?: number): Promise<QueryResult<{ items: TimelineItem[]; hasMore: boolean; totalEntries: number; historyAvailable?: boolean }>> {
+  async history(target: SessionTargetIdentity, count?: number): Promise<QueryResult<SessionHistoryPage>> {
     const entry = this.directory.resolve(target);
     if (!entry) return { ok: false, status: "unknown", error: { code: "target_unavailable" }, revision: this.directory.revision };
     if (!entry.sessionFile) return { ok: true, value: { items: [], hasMore: false, totalEntries: 0, historyAvailable: false }, revision: this.directory.revision };
     const sessionFile = entry.sessionFile;
     const key = targetIdentityKey(entry.identity);
-    const cachedEndEntryExclusive = this.desktopHistory.get(key)?.endEntryExclusive;
-    let endEntryExclusive: number;
-    if (cachedEndEntryExclusive !== undefined) {
-      endEntryExclusive = cachedEndEntryExclusive;
-    } else {
-      const tail = await replayTailFromJsonl(sessionFile, 80);
-      endEntryExclusive = tail.totalEntries - tail.cursor;
+    const history = entry.kind === "history" ? entry.identity : undefined;
+    const cached = this.desktopHistory.get(key);
+    let boundary = cached;
+    if (!boundary) {
+      const tail = await replayTailFromJsonl(sessionFile, 80, history);
+      boundary = { sessionFile, fileGeneration: tail.fileGeneration, endEntryExclusive: tail.totalEntries - tail.cursor };
     }
-    const page = await replayPageBeforeJsonl(sessionFile, endEntryExclusive, count ?? 100);
-    this.desktopHistory.set(key, { endEntryExclusive: page.cursor });
+    const page = await replayPageBeforeJsonl(sessionFile, boundary.endEntryExclusive, count ?? 100, boundary.fileGeneration, history);
+    if (this.directory.resolve(target)?.sessionFile !== sessionFile) {
+      return { ok: false, status: "unknown", error: { code: "target_unavailable" }, revision: this.directory.revision };
+    }
+    if (boundary.sessionFile !== sessionFile || page.fileGeneration !== boundary.fileGeneration || this.desktopHistory.get(key) !== cached) {
+      return { ok: false, status: "failed", error: { code: HISTORY_CHANGED }, revision: this.directory.revision };
+    }
+    this.desktopHistory.set(key, { ...boundary, endEntryExclusive: page.cursor });
     return { ok: true, value: { items: page.items, hasMore: page.hasMore, totalEntries: page.totalEntries, historyAvailable: true }, revision: this.directory.revision };
   }
 

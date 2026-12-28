@@ -6,6 +6,8 @@
  */
 import type {
   ClientCommand,
+  ClientCommandPayload,
+  HostSessionList,
   CommandResult,
   ExecutionProjection,
   ExtensionUiResponse,
@@ -25,6 +27,8 @@ import {
   MOBILE_PROTOCOL_REVISION,
   MOBILE_SDK_VERSION,
 } from "./protocol/index.js";
+
+export type HostSessionListOptions = Omit<Extract<ClientCommandPayload, { type: "list_host_sessions" }>, "type">;
 
 export type ConnectionState = "connecting" | "connected" | "disconnected" | "reconnecting";
 
@@ -135,6 +139,7 @@ export class MobileClient {
   private readonly random: () => number;
   private reconnectAttempt = 0;
   private socketGeneration = 0;
+  private currentSessionPage?: { generation: number; promise: Promise<HostSessionList> };
   private connectedAt = 0;
   private connectStartedAt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -294,6 +299,22 @@ export class MobileClient {
     return this.sendCommand({ type: "get_execution_projections" }, 30_000, options?.signal) as Promise<{ projections: ExecutionProjection[]; revision: number }>;
   }
 
+  listHostSessions(options: HostSessionListOptions = {}, signal?: AbortSignal): Promise<HostSessionList> {
+    const { scope, ...filters } = options;
+    const scoped = this.hasCapability("session_list_scope") && (this.options.capabilities?.includes("session_list_scope") ?? true);
+    const selection = scoped && scope ? { scope } : scope === "monitor" ? { includeMonitor: true } : {};
+    // 只共享当前连接的无筛选启动页，不能合并搜索、翻页或其他视图。
+    const startup = scope === "current" && filters.limit === 100 && Object.keys(filters).length === 1;
+    if (startup && !signal && this.currentSessionPage?.generation === this.socketGeneration) return this.currentSessionPage.promise;
+    const request = this.sendCommand({ type: "list_host_sessions", ...filters, ...selection }, 30_000, signal) as Promise<HostSessionList>;
+    if (!startup) return request;
+    const promise = request.finally(() => {
+      if (this.currentSessionPage?.promise === promise) this.currentSessionPage = undefined;
+    });
+    this.currentSessionPage = { generation: this.socketGeneration, promise };
+    return promise;
+  }
+
   getSnapshot(sessionId: string, target: SessionTargetIdentity, options?: { signal?: AbortSignal }): Promise<SessionSnapshot> {
     return this.sendCommand({ type: "get_snapshot", sessionId, target }, 30_000, options?.signal) as Promise<SessionSnapshot>;
   }
@@ -421,7 +442,7 @@ export class MobileClient {
       // Kept during the bridge period for old Hosts; never used by the new SDK to gate ready.
       releaseVersion: this.options.releaseVersion ?? this.productVersion,
       // 客户端必须声明它实际会发起的命令族；Host 对新命令逐个做 capability 门禁，漏声明会得到 capability_mismatch。
-      capabilities: this.options.capabilities ?? ["session_control", "extension_ui", "monitor_read", "session_filter", "execution_projection_read", "plan", "plan_refine", "notification_control", "background_transport", "herdr_launch", "herdr_settings", "herdr_session_close"],
+      capabilities: this.options.capabilities ?? ["session_control", "extension_ui", "monitor_read", "session_filter", "session_list_scope", "execution_projection_read", "plan", "plan_refine", "notification_control", "background_transport", "herdr_launch", "herdr_settings", "herdr_session_close"],
       requestId: `hello-${++this.helloSeq}`,
     };
     this.sendRaw(JSON.stringify(hello));

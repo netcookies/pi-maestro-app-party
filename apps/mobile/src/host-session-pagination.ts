@@ -1,15 +1,23 @@
-import { sessionTargetKey, type HostSessionList, type HostSessionSummary, type SessionPresentation, type SessionSummaryPatch, type SessionTargetIdentity, type SessionVisibility, type WorkspaceWindowProjection } from "@maestro-mobile/shared";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { sessionTargetKey, type HostSessionList, type HostSessionListScope, type HostSessionSummary, type SessionPresentation, type SessionSummaryPatch, type SessionTargetIdentity, type SessionVisibility, type WorkspaceWindowProjection } from "@maestro-mobile/shared";
+import { isSessionPresentation as isServerSessionPresentation } from "@maestro-mobile/mobile-sdk/protocol";
+import { filterSessionSummaries, type SessionFilter } from "./filter-state";
 
-/** Stable token for role changes that must invalidate both session-list tabs. */
-export function sessionRoleRevision(projections: Iterable<WorkspaceWindowProjection>): string {
+export { isServerSessionPresentation };
+
+/** 列表成员和角色的版本标记，忽略遥测活跃度及排序变动。 */
+export function sessionRoleRevision(projections: Iterable<WorkspaceWindowProjection>, visibility?: SessionVisibility): string {
   return JSON.stringify(
     [...projections].flatMap((projection) => projection.data.windows)
-      .filter((window) => window.presentation?.role === "monitor" || window.presentation?.role === "session")
-      .map((window) => [window.sessionId, window.endpointId, window.presentation?.role, window.presentation?.revision]),
+      .filter((window) => (window.presentation?.role === "monitor" || window.presentation?.role === "session")
+        && (visibility === undefined || window.presentation.visibility === visibility))
+      .map((window) => JSON.stringify([
+        window.target ? sessionTargetKey(window.target) : [window.sessionId, window.identity.workspaceId, window.identity.ownerId, window.identity.ownerNonce, window.endpointId],
+        window.presentation?.role, window.presentation?.visibility, window.presentation?.revision,
+      ]))
+      .sort(),
   );
 }
-import { isSessionPresentation as isServerSessionPresentation } from "@maestro-mobile/mobile-sdk/protocol";
-export { isServerSessionPresentation };
 
 export function filterSessionsByVisibility(
   sessions: readonly HostSessionSummary[],
@@ -20,7 +28,9 @@ export function filterSessionsByVisibility(
 
 /** Current shows a known runtime in the Sessions list, including readonly sleeping telemetry. */
 export function isCurrentSessionSummary(session: HostSessionSummary): boolean {
-  return session.runtimeStatus !== "history" && session.presentation?.visibility === "session_list";
+  const status = session.runtimeStatus;
+  return (status === "running" || status === "idle" || status === "sleeping")
+    && session.presentation?.visibility === "session_list";
 }
 
 export interface HostSessionPageState {
@@ -89,22 +99,31 @@ export function canLoadMoreSessions(input: {
     && input.lastRequestedCursor !== input.nextCursor;
 }
 
+function exactSummaryKey(session: HostSessionSummary): string | undefined {
+  return session.target ? sessionTargetKey(session.target) : session.targetKey;
+}
+
+/** 回退键仅用于 React 行和列表合并，不能用于打开会话。 */
+export function hostSessionRowKey(session: HostSessionSummary): string {
+  return exactSummaryKey(session) ?? session.id;
+}
+
 export function mergeHostSessionPage(
   current: HostSessionSummary[],
   response: HostSessionList,
   reset: boolean,
 ): HostSessionPageState {
   const merged = reset ? [] : [...current];
-  const indexes = new Map(merged.map((session, index) => [session.targetKey ?? session.id, index]));
+  const indexes = new Map(merged.map((session, index) => [hostSessionRowKey(session), index]));
 
   for (const session of response.sessions) {
-    const key = session.targetKey ?? session.id;
+    const key = hostSessionRowKey(session);
     const index = indexes.get(key);
     if (index === undefined) {
       indexes.set(key, merged.length);
       merged.push(session);
-    } else {
-      merged[index] = session;
+    } else if ((merged[index].summaryRevision ?? 0) <= (session.summaryRevision ?? 0)) {
+      merged[index] = mergeSessionPresentation(merged[index], session);
     }
   }
 
@@ -128,7 +147,27 @@ export function removeHostSessionSummary(
   target: SessionTargetIdentity,
 ): HostSessionSummary[] {
   const key = sessionTargetKey(target);
-  return current.filter((session) => (session.targetKey ?? (session.target ? sessionTargetKey(session.target) : undefined)) !== key);
+  return current.filter((session) => exactSummaryKey(session) !== key);
+}
+
+function applySummaryPatch(session: HostSessionSummary, patch: SessionSummaryPatch, revision: number): HostSessionSummary {
+  if ((session.summaryRevision ?? 0) >= revision) return session;
+  const usage = patch.usage;
+  // reset 结束上一轮运行时投影，应用新值前清除旧指标。
+  const base = patch.reset
+    ? (({ activeSince: _activeSince, lastActivityAt: _lastActivityAt, messageCount: _messageCount,
+        usage: _usage, totalTokens: _totalTokens, cost: _cost, context: _context, ...withoutStale } = session) => withoutStale)(session)
+    : session;
+  return {
+    ...base,
+    ...(patch.runtimeStatus !== undefined ? { runtimeStatus: patch.runtimeStatus } : {}),
+    ...(patch.activeSince !== undefined ? (patch.activeSince === null ? { activeSince: undefined } : { activeSince: patch.activeSince }) : {}),
+    ...(patch.lastActivityAt !== undefined ? { lastActivityAt: patch.lastActivityAt, updatedAt: patch.lastActivityAt } : {}),
+    ...(patch.messageCount !== undefined ? { messageCount: patch.messageCount } : {}),
+    ...(usage !== undefined ? { usage, totalTokens: usage.totalTokens, cost: usage.cost } : {}),
+    ...(patch.context !== undefined ? { context: patch.context } : {}),
+    summaryRevision: revision,
+  } as HostSessionSummary;
 }
 
 export function patchHostSessionSummary(
@@ -138,29 +177,33 @@ export function patchHostSessionSummary(
   revision: number,
 ): HostSessionSummary[] {
   const key = sessionTargetKey(target);
-  return current.map((session) => {
-    // Event targets are exact identities. A legacy row without target metadata cannot
-    // safely accept a patch from a different endpoint sharing the same sessionId.
-    if ((session.targetKey ?? (session.target ? sessionTargetKey(session.target) : undefined)) !== key) return session;
-    if ((session.summaryRevision ?? 0) >= revision) return session;
-    const usage = patch.usage;
-    // Reset is a boundary for the target's live projection. Remove fields that may
-    // have been merged by an earlier runtime before applying any values in this patch.
-    const base = patch.reset
-      ? (({ activeSince: _activeSince, lastActivityAt: _lastActivityAt, messageCount: _messageCount,
-          usage: _usage, totalTokens: _totalTokens, cost: _cost, context: _context, ...withoutStale } = session) => withoutStale)(session)
-      : session;
-    return {
-      ...base,
-      ...(patch.runtimeStatus !== undefined ? { runtimeStatus: patch.runtimeStatus } : {}),
-      ...(patch.activeSince !== undefined ? (patch.activeSince === null ? { activeSince: undefined } : { activeSince: patch.activeSince }) : {}),
-      ...(patch.lastActivityAt !== undefined ? { lastActivityAt: patch.lastActivityAt, updatedAt: patch.lastActivityAt } : {}),
-      ...(patch.messageCount !== undefined ? { messageCount: patch.messageCount } : {}),
-      ...(usage !== undefined ? { usage, totalTokens: usage.totalTokens, cost: usage.cost } : {}),
-      ...(patch.context !== undefined ? { context: patch.context } : {}),
-      summaryRevision: revision,
-    } as HostSessionSummary;
-  });
+  return current.map((session) => exactSummaryKey(session) === key ? applySummaryPatch(session, patch, revision) : session);
+}
+
+type SummaryPatches = ReadonlyMap<string, { patch: SessionSummaryPatch; revision: number }>;
+
+/** 仅更新已加载行，未知目标的补丁不能证明其列表归属。 */
+export function applyHostSessionSummaryPatches(sessions: HostSessionSummary[], updates: SummaryPatches): HostSessionSummary[] {
+  if (!updates.size) return sessions;
+  let changed = false;
+  const next: HostSessionSummary[] = [];
+  for (const session of sessions) {
+    const key = exactSummaryKey(session);
+    const update = key === undefined ? undefined : updates.get(key);
+    if (!update || update.revision < (session.summaryRevision ?? 0)) {
+      next.push(session);
+      continue;
+    }
+    if (update.patch.reset && update.patch.runtimeStatus === "sleeping") {
+      // 迟到的分页响应不能恢复已注销的进程代次。
+      changed = true;
+      continue;
+    }
+    const patched = applySummaryPatch(session, update.patch, update.revision);
+    changed ||= patched !== session;
+    next.push(patched);
+  }
+  return changed ? next : sessions;
 }
 
 export function mergeTargetedHostSessions(
@@ -195,4 +238,196 @@ export function isLoadMoreResponseCurrent(input: {
   return input.expectedGeneration === input.currentGeneration
     && input.expectedQuery === input.currentQuery
     && input.expectedCursor === input.currentCursor;
+}
+
+type ListRequest = { scope?: HostSessionListScope; limit: number; cursor?: string; query?: string; cwd?: string };
+type ListConnection = { connected: boolean; generation: number };
+type ListContext = {
+  active: boolean;
+  connection: ListConnection;
+  roleRevision?: string;
+  key: string;
+  slot: "unfiltered" | "filtered";
+  options: Omit<ListRequest, "limit" | "cursor">;
+};
+type ListSnapshot = {
+  context: ListContext;
+  page: HostSessionPageState;
+  usedCursors: ReadonlySet<string>;
+};
+type ListOperation = { context: ListContext; cursor?: string; failed: boolean };
+type ListSnapshots = Partial<Record<ListContext["slot"], ListSnapshot>>;
+
+function snapshotFor(snapshots: ListSnapshots, context: ListContext) {
+  const snapshot = snapshots[context.slot];
+  return snapshot && snapshot.context.key === context.key
+    && snapshot.context.connection.generation === context.connection.generation ? snapshot : undefined;
+}
+
+function liveListSnapshot(snapshot: ListSnapshot | undefined, context: ListContext): ListSnapshot | undefined {
+  return snapshot && context.connection.connected && snapshot.context.connection === context.connection
+    && snapshot.context.roleRevision === context.roleRevision ? snapshot : undefined;
+}
+
+/** 各列表按连接分别保留未筛选及最近一次筛选的分页进度。 */
+export function useHostSessionPages({
+  scope, filter, active, connected, connectionGeneration, roleRevision,
+  patches, listHostSessions, startupList, startupListFresh,
+}: {
+  scope?: HostSessionListScope;
+  filter?: SessionFilter;
+  active: boolean;
+  connected: boolean;
+  connectionGeneration: number;
+  roleRevision?: string;
+  patches: SummaryPatches;
+  listHostSessions(options: ListRequest): Promise<HostSessionList>;
+  startupList?: HostSessionList | null;
+  startupListFresh?: boolean;
+}) {
+  const query = filter?.query || undefined;
+  const cwd = filter?.cwds?.length === 1 ? filter.cwds[0] : undefined;
+  const key = JSON.stringify([scope, query, [...(filter?.cwds ?? [])].sort()]);
+  const slot = query || filter?.cwds?.length ? "filtered" : "unfiltered";
+  const connection = useMemo(() => ({ connected, generation: connectionGeneration }), [connected, connectionGeneration]);
+  const context = useMemo<ListContext>(() => ({
+    active, connection, roleRevision, key, slot,
+    options: { ...(scope ? { scope } : {}), ...(query ? { query } : {}), ...(cwd ? { cwd } : {}) },
+  }), [active, connection, roleRevision, key, slot, scope, query, cwd]);
+  const startup = scope === "current" && slot === "unfiltered" ? startupList : undefined;
+  const [snapshots, setSnapshots] = useState<ListSnapshots>({});
+  const snapshotsRef = useRef(snapshots);
+  const [operation, setOperation] = useState<ListOperation>();
+  const operationRef = useRef(operation);
+  const latestRef = useRef({ patches, listHostSessions });
+  const contextRef = useRef<ListContext>(undefined);
+  const startupRef = useRef<{ list: HostSessionList; connection: ListConnection; roleRevision?: string }>(undefined);
+
+  const saveSnapshots = useCallback((next: ListSnapshots) => {
+    snapshotsRef.current = next;
+    setSnapshots(next);
+  }, []);
+  const saveOperation = useCallback((next?: ListOperation) => {
+    operationRef.current = next;
+    setOperation(next);
+  }, []);
+
+  useLayoutEffect(() => {
+    latestRef.current = { patches, listHostSessions };
+  }, [patches, listHostSessions]);
+  useLayoutEffect(() => {
+    contextRef.current = context;
+    return () => {
+      contextRef.current = undefined;
+      if (operationRef.current?.context === context) operationRef.current = undefined;
+    };
+  }, [context]);
+  useLayoutEffect(() => {
+    // 即使未选中「当前」，也需记录启动时的角色基线。
+    if (!connected || !startupList || !startupListFresh) {
+      startupRef.current = undefined;
+      return;
+    }
+    const seen = startupRef.current;
+    if (!seen || seen.list !== startupList || seen.connection !== connection || seen.roleRevision === undefined) {
+      startupRef.current = { list: startupList, connection, roleRevision };
+    }
+  }, [connected, connection, roleRevision, startupList, startupListFresh]);
+  useLayoutEffect(() => {
+    let next = snapshotsRef.current;
+    for (const name of ["unfiltered", "filtered"] as const) {
+      const snapshot = next[name];
+      if (!snapshot || snapshot.context.connection.generation !== connectionGeneration) continue;
+      const sessions = applyHostSessionSummaryPatches(snapshot.page.sessions, patches);
+      // 首次收到工作区投影只建立基线，不算角色变化。
+      const baseline = snapshot.context.connection === connection && snapshot.context.roleRevision === undefined
+        && roleRevision !== undefined ? { ...snapshot.context, roleRevision } : snapshot.context;
+      if (sessions !== snapshot.page.sessions || baseline !== snapshot.context) {
+        next = { ...next, [name]: { ...snapshot, context: baseline, page: { ...snapshot.page, sessions } } };
+      }
+    }
+    if (next !== snapshotsRef.current) saveSnapshots(next);
+  }, [connection, connectionGeneration, patches, roleRevision, saveSnapshots]);
+
+  const installPage = useCallback((response: HostSessionList, previous?: ListSnapshot, cursor?: string) => {
+    const page = mergeHostSessionPage(previous?.page.sessions ?? [], response, cursor === undefined);
+    page.sessions = applyHostSessionSummaryPatches(page.sessions, latestRef.current.patches);
+    const usedCursors = new Set(previous?.usedCursors);
+    if (cursor) usedCursors.add(cursor);
+    saveSnapshots({ ...snapshotsRef.current, [context.slot]: { context, page, usedCursors } });
+  }, [context, saveSnapshots]);
+
+  const request = useCallback(async (nextPage: boolean, manual = false) => {
+    if (!active || !connected || contextRef.current !== context) return;
+    const operation = operationRef.current;
+    if (operation?.context === context && (!operation.failed || !manual)) return;
+    const snapshot = snapshotFor(snapshotsRef.current, context);
+    const previous = nextPage ? liveListSnapshot(snapshot, context) : undefined;
+    const cursor = previous?.page.nextCursor;
+    if (nextPage && !cursor) return;
+    const pending = { context, cursor, failed: false };
+    const current = () => operationRef.current === pending && contextRef.current === context;
+    saveOperation(pending);
+    try {
+      const limit = scope === "monitor" || (scope === "current" && !cursor) ? 100 : 30;
+      const response = await latestRef.current.listHostSessions({ ...context.options, limit, ...(cursor ? { cursor } : {}) });
+      if (!current()) return;
+      if (response.hasMore && (!response.nextCursor || response.nextCursor === cursor || previous?.usedCursors.has(response.nextCursor))) {
+        throw new Error("session_list_pagination_stalled");
+      }
+      // 在途请求期间，前一页可能已被补丁更新。
+      installPage(response, cursor ? snapshotFor(snapshotsRef.current, context) : undefined, cursor);
+      saveOperation();
+    } catch {
+      if (current()) saveOperation({ ...pending, failed: true });
+    }
+  }, [active, connected, context, installPage, saveOperation, scope]);
+
+  useEffect(() => {
+    if (!active || !connected) return;
+    const snapshot = snapshotFor(snapshotsRef.current, context);
+    if (liveListSnapshot(snapshot, context)) return;
+    // 只复用同连接、同角色基线的启动首屏，不能覆盖已翻页数据。
+    const bootstrap = startupRef.current;
+    if (startup && bootstrap && bootstrap.list === startup && bootstrap.connection === connection
+      && bootstrap.roleRevision === roleRevision && snapshot?.context.connection !== connection) {
+      installPage(startup);
+      saveOperation();
+    } else {
+      void request(false);
+    }
+  }, [active, connected, connection, context, roleRevision, startup, startupListFresh, installPage, request, saveOperation]);
+
+  const snapshot = snapshotFor(snapshots, context);
+  const live = liveListSnapshot(snapshot, context);
+  const sessions = useMemo(() => {
+    const rows = snapshot?.page.sessions ?? (startup ? applyHostSessionSummaryPatches(startup.sessions, patches) : []);
+    if (scope === "monitor") return filterSessionsByVisibility(rows, "monitor_tab");
+    const filtered = filterSessionSummaries(rows, filter);
+    return scope === "current" ? filtered.filter(isCurrentSessionSummary) : filtered;
+  }, [snapshot?.page.sessions, startup, patches, filter, scope]);
+  const currentOperation = operation?.context === context ? operation : undefined;
+  const autoPage = active && !!live?.page.nextCursor && (scope === "monitor" || sessions.length === 0);
+  useEffect(() => {
+    // 旧 Host 混合分页可能连续多页都没有 Monitor 或符合本地筛选的会话。
+    if (autoPage && !currentOperation) void request(true);
+  }, [autoPage, currentOperation, live?.page.nextCursor, request]);
+
+  const canOpen = useCallback((session: HostSessionSummary) => {
+    if (!active || contextRef.current !== context) return false;
+    const snapshot = snapshotFor(snapshotsRef.current, context);
+    return liveListSnapshot(snapshot, context)?.page.sessions.includes(session) ?? false;
+  }, [active, context]);
+
+  return {
+    context, sessions, canOpen,
+    total: snapshot?.page.sessions.length === sessions.length ? snapshot?.page.total : undefined,
+    failed: currentOperation?.failed === true,
+    loading: active && connected && !live && !currentOperation?.failed,
+    refreshing: currentOperation !== undefined && !currentOperation.failed && !currentOperation.cursor,
+    loadingMore: currentOperation ? currentOperation.cursor !== undefined && !currentOperation.failed : autoPage,
+    refresh: () => request(false, true),
+    loadMore: () => request(true),
+    retry: () => request(currentOperation?.cursor !== undefined, true),
+  };
 }

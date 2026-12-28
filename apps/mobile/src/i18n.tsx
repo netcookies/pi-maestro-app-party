@@ -229,6 +229,9 @@ export interface I18nDictionary {
   retry: string;
   loadingSessions: string;
   loadingSessionDetail: string;
+  loadEarlierMessages: string;
+  openPendingAsk: string;
+  openPendingPlan: string;
   retrySessionDetail: string;
   noSessionMessages: string;
   noSessionMessagesDesc: string;
@@ -596,6 +599,9 @@ export const DICTIONARIES: Record<Language, I18nDictionary> = {
     retry: "重试",
     loadingSessions: "加载会话列表中...",
     loadingSessionDetail: "正在加载会话详情...",
+    loadEarlierMessages: "⬆ 加载更早消息",
+    openPendingAsk: "查看会话与作答",
+    openPendingPlan: "查看并处理计划",
     retrySessionDetail: "会话详情加载失败，点击重试",
     noSessionMessages: "暂无消息",
     noSessionMessagesDesc: "发送第一条指令开始对话",
@@ -977,6 +983,9 @@ export const DICTIONARIES: Record<Language, I18nDictionary> = {
     retry: "Retry",
     loadingSessions: "Loading sessions...",
     loadingSessionDetail: "Loading session...",
+    loadEarlierMessages: "⬆ Load earlier messages",
+    openPendingAsk: "Open session and answer",
+    openPendingPlan: "Review plan",
     retrySessionDetail: "Session failed to load. Tap to retry",
     noSessionMessages: "No messages",
     noSessionMessagesDesc: "Send the first prompt to start",

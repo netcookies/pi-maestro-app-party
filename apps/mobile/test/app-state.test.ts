@@ -120,6 +120,46 @@ describe("AppState reducer", () => {
     state = reduceEvent(state, { type: "__execution_projections_load", projections: [stale], revision: 1, connectionGeneration: state.connectionGeneration });
     expect(state.workspaceWindowProjections.get(JSON.stringify(["workspace", "workspace"]))?.revision).toBe(2);
   });
+  it("uses startup cache for display only and discards stale connection pages", () => {
+    const target = { sessionId: "cold", endpointId: "desktop", normalizedCwd: "/work", processGeneration: "g1" };
+    const event = {
+      type: "__host_session_list_load" as const, connectionGeneration: 0,
+      list: { observedAt: "", sessions: [{ id: "cold", ...target, target, runtimeStatus: "idle" as const, cwd: "/work", cwdName: "work", path: "", title: "Cold", messageCount: 2, updatedAt: "" }] },
+    };
+    const cached = reduceEvent(createInitialState(), { ...event, cached: true });
+    expect(cached.hostSessionList?.sessions).toHaveLength(1);
+    expect(cached.hostSessionListFresh).toBe(false);
+    expect(cached.activeSessionTargets.size).toBe(0);
+    expect(cached.targetedSessions.size).toBe(0);
+    const fresh = reduceEvent(cached, event);
+    expect(fresh.hostSessionListFresh).toBe(true);
+    expect(fresh.activeSessionTargets.get("cold")).toBe(sessionTargetKey(target));
+    const reset = reduceEvent(fresh, { type: "__connection_reset", connectionGeneration: 1 });
+    expect(reduceEvent(reset, event)).toBe(reset);
+    expect(reset.hostSessionListFresh).toBe(false);
+  });
+
+  it("does not mistake a live item for a hydrated page or lose a history detail to the current bootstrap", () => {
+    const target = { sessionId: "s1", endpointId: "history", normalizedCwd: "/work", processGeneration: "persisted" };
+    const key = sessionTargetKey(target);
+    const live = reduceEvent(createInitialState(), {
+      type: "timeline_item", sessionId: "s1", target, item: { id: "m1", kind: "user", text: "hello", createdAt: "" }, seq: 1,
+    });
+    expect(live.sessionHistory.has(key)).toBe(false);
+    const snapshot = reduceEvent(live, {
+      type: "__snapshot_load", target, items: [], hasMoreHistory: true,
+      session: { id: "s1", cwd: "/work", title: "test", sessionFile: "/s1.jsonl", updatedAt: "", messageCount: 1, pendingMessageCount: 0, runState: "idle" },
+    });
+    const boot = reduceEvent(snapshot, { type: "__host_session_list_load", list: { sessions: [], observedAt: "" }, connectionGeneration: 0 });
+    expect(boot.targetedSessions.get(key)?.sessionFile).toBe("/s1.jsonl");
+    expect(boot.sessionHistory.get(key)).toEqual({ target, hasMore: true });
+    const lastPage = reduceEvent(boot, { type: "__history_prepend", sessionId: "s1", target, items: [], hasMore: false, seq: 0 });
+    expect(lastPage.sessionHistory.get(key)?.hasMore).toBe(false);
+    const replay = reduceEvent(lastPage, { type: "timeline_snapshot", sessionId: "s1", target, items: [], seq: 2 });
+    expect(replay.sessionHistory.get(key)?.hasMore).toBe(true);
+    expect(reduceEvent(lastPage, { type: "__connection_reset" }).sessionHistory.size).toBe(0);
+  });
+
   it("loads cold-start session summaries with exact target selection", () => {
     const target = { sessionId: "cold", endpointId: "desktop", normalizedCwd: "/work", processGeneration: "g1" };
     const state = reduceEvent(createInitialState(), {
@@ -326,6 +366,21 @@ describe("AppState reducer", () => {
       });
     }
     expect(state.sessionSummaryPatches.size).toBe(MAX_SESSION_SUMMARY_PATCHES);
+  });
+
+  it("clears control for a closed target while keeping its last visible history", () => {
+    const target = { sessionId: "closed", endpointId: "desktop", normalizedCwd: "/work", processGeneration: "g1" };
+    const key = sessionTargetKey(target);
+    const state = reduceEvent(createInitialState(), {
+      type: "__snapshot_load", target, items: [{ id: "1", kind: "user", text: "visible", createdAt: "" }],
+      session: { id: target.sessionId, title: "closed", cwd: "/work", messageCount: 1, pendingMessageCount: 0, updatedAt: "", runState: "idle",
+        presentation: { role: "session", visibility: "session_list", revision: 1, control: {
+          mode: "desktop_plugin", canPrompt: true, canAbort: true, canSteer: false, canFollowUp: false, canAnswerAsk: true,
+        } } },
+    });
+    const closed = reduceEvent(state, { type: "session_summary_updated", target, patch: { reset: true, runtimeStatus: "sleeping" }, revision: 2, seq: 2 });
+    expect(closed.targetedSessions.get(key)?.presentation).toBeUndefined();
+    expect(closed.targetedTimelines.get(key)?.[0]?.text).toBe("visible");
   });
 
   it("starts a fresh summary patch epoch on reset", () => {

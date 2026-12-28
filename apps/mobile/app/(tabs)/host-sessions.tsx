@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   FlatList,
@@ -18,21 +18,10 @@ import { useTheme, MIUIX_RADIUS, MIUIX_SPACE, MIUIX_TYPE } from "../../src/theme
 import { LineIcon } from "../../src/components/LineIcon";
 import { HostSessionCard } from "../../src/components/HostSessionCard";
 import { useI18n } from "../../src/i18n";
-import { sessionTargetKey, type HostSessionSummary } from "@maestro-mobile/shared";
-import {
-  beginFilterRequest,
-  createFilterState,
-  filterSessionSummaries,
-  isFilterResponseCurrent,
-  isPageResponseCurrent,
-  updateFilterState,
-  type FilterState,
-} from "../../src/filter-state";
-import { canLoadMoreSessions, isCurrentSessionSummary, mergeHostSessionPage, patchHostSessionSummary, removeHostSessionSummary, sessionRoleRevision, shouldShowSessionListSkeleton } from "../../src/host-session-pagination";
+import type { HostSessionSummary } from "@maestro-mobile/shared";
+import { createFilterState, updateFilterState, type FilterState } from "../../src/filter-state";
+import { hostSessionRowKey, sessionRoleRevision, useHostSessionPages } from "../../src/host-session-pagination";
 import { routeForOpenedSession, selectSessionTarget } from "../../src/session-navigation";
-
-
-const PAGE_SIZE = 30;
 
 type SessionView = "current" | "all";
 
@@ -43,57 +32,38 @@ export default function HostSessionsScreen({ active = true }: { active?: boolean
   const { theme } = useTheme();
   const { t } = useI18n();
   const styles = useMemo(() => makeStyles(theme), [theme]);
-  const { state, listHostSessions, loadSessionHistory, isConnected, connectionState, hostUrl, getHerdrStatus, supportsHerdrLaunch } = useHost();
-  const sessionRoleRevisionValue = useMemo(
-    () => sessionRoleRevision(state.workspaceWindowProjections.values()),
-    [state.workspaceWindowProjections],
+  const { state, listHostSessions, isConnected, connectionState, hostUrl, getHerdrStatus, supportsHerdrLaunch } = useHost();
+  const roleRevision = useMemo(
+    () => state.executionProjectionsLoaded || state.workspaceWindowProjections.size
+      ? sessionRoleRevision(state.workspaceWindowProjections.values(), "session_list") : undefined,
+    [state.executionProjectionsLoaded, state.workspaceWindowProjections],
   );
-  const sessionRoleRevisionRef = useRef(sessionRoleRevisionValue);
 
   const [filterState, setFilterState] = useState<FilterState>(() => createFilterState());
-  const filterStateRef = useRef(filterState);
   const [queryInput, setQueryInput] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [sessionView, setSessionView] = useState<SessionView>("current");
   const [filterOpen, setFilterOpen] = useState(false);
   // 草稿多选：底部抽屉中勾选，点应用才提交（避免每次勾选都触发一次请求）
   const [cwdDraft, setCwdDraft] = useState<string[]>([]);
-  const [sessions, setSessions] = useState<HostSessionSummary[]>([]);
-  const sessionsRef = useRef<HostSessionSummary[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | undefined>();
-  const nextCursorRef = useRef<string | undefined>(undefined);
-  const [hasMore, setHasMore] = useState(false);
-  const [total, setTotal] = useState<number | undefined>();
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const loadingMoreRef = useRef(false);
-  const firstPageInFlightRef = useRef(false);
-  const lastRequestedCursorRef = useRef<string | undefined>(undefined);
-  const [error, setError] = useState<string | null>(null);
-  const [opening, setOpening] = useState<string | null>(null);
+  const [openError, setOpenError] = useState<object>();
   const [herdrAvailable, setHerdrAvailable] = useState(false);
-  const refreshedUnknownPatchRef = useRef(new Map<string, number>());
-  const hydratedConnectionGenerationRef = useRef<number | null>(null);
 
-  // Host summary 事件只 patch 当前已加载行；注销的 exact target 必须从列表移除，
-  // 否则用户会继续点到已关闭 TUI 的 stale card。
-  useEffect(() => {
-    if (state.sessionSummaryPatches.size === 0 || sessionsRef.current.length === 0) return;
-    let next = sessionsRef.current;
-    for (const update of state.sessionSummaryPatches.values()) {
-      if (update.patch.reset && update.patch.runtimeStatus === "sleeping") {
-        const removed = removeHostSessionSummary(next, update.target);
-        if (removed.length !== next.length) next = removed;
-        continue;
-      }
-      const patched = patchHostSessionSummary(next, update.target, update.patch, update.revision);
-      if (patched.some((session, index) => session !== next[index])) next = patched;
-    }
-    if (next === sessionsRef.current) return;
-    sessionsRef.current = next;
-    setSessions(next);
-  }, [state.sessionSummaryPatches]);
+  const listOptions = {
+    connected: isConnected,
+    connectionGeneration: state.connectionGeneration,
+    roleRevision,
+    patches: state.sessionSummaryPatches,
+    listHostSessions,
+    filter: filterState.filter,
+  };
+  const currentList = useHostSessionPages({
+    ...listOptions, scope: "current", active: active && sessionView === "current",
+    startupList: state.hostSessionList, startupListFresh: state.hostSessionListFresh,
+  });
+  const allList = useHostSessionPages({ ...listOptions, active: active && sessionView === "all" });
+  const list = sessionView === "current" ? currentList : allList;
+  const { sessions, canOpen, context, failed, loading, refreshing, loadingMore } = list;
 
   // Herdr 可用性决定加号入口是否显示；完整启动流程在 herdr-new-session 页。
   useEffect(() => {
@@ -114,9 +84,7 @@ export default function HostSessionsScreen({ active = true }: { active?: boolean
   }, [getHerdrStatus, isConnected, supportsHerdrLaunch]);
 
   const setFilter = useCallback((patch: Partial<FilterState["filter"]>) => {
-    const next = updateFilterState(filterStateRef.current, patch);
-    filterStateRef.current = next;
-    setFilterState(next);
+    setFilterState((current) => updateFilterState(current, patch));
   }, []);
 
   useEffect(() => {
@@ -124,164 +92,38 @@ export default function HostSessionsScreen({ active = true }: { active?: boolean
     return () => clearTimeout(timer);
   }, [queryInput, setFilter]);
 
-  const loadFirstPage = useCallback(async (refresh = false) => {
-    if (!active) return;
-    if (!isConnected) {
-      hydratedConnectionGenerationRef.current = null;
-      setLoading(sessionsRef.current.length === 0);
-      setRefreshing(false);
-      return;
-    }
-    const current = filterStateRef.current;
-    if (!refresh && hydratedConnectionGenerationRef.current === state.connectionGeneration
-      && !current.filter.query && !current.filter.cwds?.length && state.hostSessionList
-      && state.hostSessionList.sessions.every((session) => session.presentation?.visibility !== "monitor_tab")) {
-      const page = mergeHostSessionPage([], state.hostSessionList, true);
-      const scoped = filterSessionSummaries(page.sessions, current.filter);
-      sessionsRef.current = scoped;
-      setSessions(scoped);
-      nextCursorRef.current = page.nextCursor;
-      setNextCursor(page.nextCursor);
-      setHasMore(page.hasMore);
-      setTotal(page.total);
-      setLoading(false);
-      return;
-    }
-    const token = beginFilterRequest(current);
-    const hadVisibleSessions = sessionsRef.current.length > 0;
-    firstPageInFlightRef.current = true;
-    lastRequestedCursorRef.current = undefined;
-    setLoadingMore(false);
-    setError(null);
-    setLoading(!hadVisibleSessions);
-    setRefreshing(refresh || hadVisibleSessions);
+  const handleOpen = useCallback((session: HostSessionSummary) => {
+    if (!canOpen(session)) return;
     try {
-      const list = await listHostSessions({
-        limit: PAGE_SIZE,
-        ...(current.filter.query ? { query: current.filter.query } : {}),
-        // 单选语义映射到服务端 cwd 过滤；多选时本地再 scope（race-safe 由 generation token 保证）
-        ...(current.filter.cwds?.length === 1 ? { cwd: current.filter.cwds[0] } : {}),
-      });
-      if (!isFilterResponseCurrent(filterStateRef.current, token)) return;
-      const page = mergeHostSessionPage([], list, true);
-      const scoped = filterSessionSummaries(page.sessions, current.filter);
-      sessionsRef.current = scoped;
-      setSessions(scoped);
-      hydratedConnectionGenerationRef.current = state.connectionGeneration;
-      nextCursorRef.current = page.nextCursor;
-      setNextCursor(page.nextCursor);
-      setHasMore(page.hasMore);
-      setTotal(page.total);
-    } catch (e) {
-      if (isFilterResponseCurrent(filterStateRef.current, token)) setError(e instanceof Error ? e.message : "加载会话失败");
-    } finally {
-      if (isFilterResponseCurrent(filterStateRef.current, token)) {
-        firstPageInFlightRef.current = false;
-        setLoading(false);
-        setRefreshing(false);
-      }
+      router.push(routeForOpenedSession(selectSessionTarget(session)));
+      setOpenError(undefined);
+    } catch {
+      setOpenError(context);
     }
-  }, [active, isConnected, listHostSessions, state.connectionGeneration, state.hostSessionList]);
+  }, [canOpen, context, router]);
 
-  useEffect(() => {
-    if (!active) return;
-    void loadFirstPage();
-  }, [active, loadFirstPage, filterState.generation]);
-
-  useEffect(() => {
-    if (sessionRoleRevisionRef.current === sessionRoleRevisionValue) return;
-    sessionRoleRevisionRef.current = sessionRoleRevisionValue;
-    if (isConnected) void loadFirstPage(true);
-  }, [isConnected, loadFirstPage, sessionRoleRevisionValue]);
-
-  useEffect(() => {
-    if (!isConnected || state.sessionSummaryPatches.size === 0 || firstPageInFlightRef.current) return;
-    for (const update of state.sessionSummaryPatches.values()) {
-      if (update.patch.reset) continue;
-      const key = sessionTargetKey(update.target);
-      const loaded = sessionsRef.current.some((session) => session.targetKey === key);
-      if (loaded || refreshedUnknownPatchRef.current.get(key) === update.revision) continue;
-      refreshedUnknownPatchRef.current.set(key, update.revision);
-      void loadFirstPage(true);
-      break;
-    }
-  }, [isConnected, loadFirstPage, state.sessionSummaryPatches]);
-
-  const loadMore = useCallback(async () => {
-    const current = filterStateRef.current;
-    const cursor = nextCursorRef.current;
-    if (!canLoadMoreSessions({
-      connected: isConnected,
-      hasMore,
-      nextCursor: cursor,
-      loading: loadingMoreRef.current,
-      lastRequestedCursor: lastRequestedCursorRef.current,
-      firstPageInFlight: firstPageInFlightRef.current,
-    })) return;
-    const token = beginFilterRequest(current, cursor);
-    loadingMoreRef.current = true;
-    lastRequestedCursorRef.current = cursor;
-    setLoadingMore(true);
-    try {
-      const list = await listHostSessions({
-        limit: PAGE_SIZE,
-        cursor,
-        ...(current.filter.query ? { query: current.filter.query } : {}),
-        ...(current.filter.cwds?.length === 1 ? { cwd: current.filter.cwds[0] } : {}),
-      });
-      if (!isPageResponseCurrent(filterStateRef.current, token, nextCursorRef.current)) return;
-      const page = mergeHostSessionPage(sessionsRef.current, list, false);
-      const scoped = filterSessionSummaries(page.sessions, current.filter);
-      sessionsRef.current = scoped;
-      setSessions(scoped);
-      nextCursorRef.current = page.nextCursor;
-      setNextCursor(page.nextCursor);
-      setHasMore(page.hasMore);
-      setTotal(page.total);
-    } catch (e) {
-      if (isPageResponseCurrent(filterStateRef.current, token, nextCursorRef.current)) setError(e instanceof Error ? e.message : "加载更多失败");
-      lastRequestedCursorRef.current = undefined;
-    } finally {
-      loadingMoreRef.current = false;
-      setLoadingMore(false);
-    }
-  }, [hasMore, isConnected, listHostSessions]);
-
-  const handleOpen = useCallback(async (session: HostSessionSummary) => {
-    if (opening) return;
-    setOpening(session.targetKey ?? session.id);
-    setError(null);
-    try {
-      // Mobile 只选择 Host 发布的 exact target，不执行任何 Host session lifecycle。
-      const opened = selectSessionTarget(session);
-      await loadSessionHistory(opened.sessionId, opened.targetKey);
-      router.push(routeForOpenedSession(opened));
-    } catch (error) {
-      const raw = error instanceof Error ? error.message : "";
-      setError(raw === "session_target_unavailable"
-        ? "该会话没有可验证的精确目标，暂时无法打开"
-        : raw || "打开会话失败");
-    } finally {
-      setOpening(null);
-    }
-  }, [loadSessionHistory, opening, router]);
-
-  const cwdOptions = useMemo(() => Array.from(new Set(sessions.map((session) => session.cwd))).sort(), [sessions]);
-  const scopedSessions = useMemo(() => {
-    const filtered = filterSessionSummaries(sessions, filterState.filter);
-    return sessionView === "all" ? filtered : filtered.filter(isCurrentSessionSummary);
-  }, [filterState.filter, sessionView, sessions]);
+  const cwdOptions = useMemo(() => Array.from(new Set([
+    ...(filterState.filter.cwds ?? []), ...sessions.map((session) => session.cwd),
+  ])).sort(), [filterState.filter.cwds, sessions]);
   const rows = useMemo<Row[]>(() => {
     const groups = new Map<string, HostSessionSummary[]>();
-    for (const session of scopedSessions) groups.set(session.cwd, [...(groups.get(session.cwd) ?? []), session]);
+    for (const session of sessions) {
+      const group = groups.get(session.cwd);
+      if (group) group.push(session);
+      else groups.set(session.cwd, [session]);
+    }
     return Array.from(groups.entries()).flatMap(([cwd, group]) => [
       { type: "group", key: `g:${cwd}`, cwd, count: group.length } as Row,
-      ...group.map((session) => ({ type: "session", key: `s:${session.targetKey ?? session.id}`, session } as Row)),
+      ...group.map((session) => ({ type: "session", key: `s:${hostSessionRowKey(session)}`, session } as Row)),
     ]);
-  }, [scopedSessions]);
+  }, [sessions]);
 
   const selectedCount = (filterState.filter.cwds?.length ?? 0) + (filterState.filter.query ? 1 : 0);
-  const loadedLabel = typeof total === "number" ? `${sessions.length}/${total}` : String(sessions.length);
+  const loadedLabel = list.total === undefined ? String(sessions.length) : `${sessions.length}/${list.total}`;
+  const connectionLabel = connectionState === "connecting" ? t.connectingHost
+    : connectionState === "reconnecting" ? t.reconnectingHost
+    : isConnected ? t.onlineBadge : t.notConnected;
+  const error = failed ? t.connectionError : openError === context ? `${t.openSessionDetail} · ${t.error}` : undefined;
 
   return (
     <View style={[styles.container, { backgroundColor: theme.bg }]}>
@@ -292,7 +134,7 @@ export default function HostSessionsScreen({ active = true }: { active?: boolean
               <Text style={[styles.topHeaderTitle, { color: theme.text }]}>{t.tabSessions}</Text>
               <View style={styles.headerSubtitleWrap}>
                 <Text style={[styles.topHeaderSub, { color: theme.muted }]} numberOfLines={1}>
-                  {hostUrl ? hostUrl.replace(/^wss?:\/\//, "").replace(/\/ws$/, "") : connectionState}
+                  {hostUrl ? hostUrl.replace(/^wss?:\/\//, "").replace(/\/ws$/, "") : connectionLabel}
                 </Text>
               </View>
             </View>
@@ -328,23 +170,31 @@ export default function HostSessionsScreen({ active = true }: { active?: boolean
         </SafeAreaView>
       </View>
 
-      {error && sessions.length > 0 ? (
-        <TouchableOpacity style={styles.errorPanel} onPress={() => setError(null)} accessibilityRole="button">
+      {error ? (
+        <View style={styles.errorPanel}>
           <Text style={styles.errorText}>{error}</Text>
-        </TouchableOpacity>
+          <TouchableOpacity accessibilityRole="button" onPress={() => {
+            setOpenError(undefined);
+            if (failed) void list.retry();
+          }}>
+            <Text style={[styles.retryText, { color: theme.accent }]}>{failed ? t.retry : t.close}</Text>
+          </TouchableOpacity>
+        </View>
       ) : null}
-      {error && sessions.length === 0 ? <View style={styles.errorPanel}><Text style={styles.errorText}>{error}</Text><TouchableOpacity onPress={() => void loadFirstPage()}><Text style={[styles.retryText, { color: theme.accent }]}>{t.retry}</Text></TouchableOpacity></View> : shouldShowSessionListSkeleton({ connected: isConnected, loading, sessionCount: sessions.length }) ? <View style={styles.center}><ActivityIndicator color={theme.accent} /><Text style={styles.centerText}>{t.loadingSessions}</Text></View> : (
+      {!error && sessions.length === 0 && (loading || refreshing || loadingMore) ? (
+        <View style={styles.center}><ActivityIndicator color={theme.accent} /><Text style={styles.centerText}>{t.loadingSessions}</Text></View>
+      ) : (
         <FlatList
           data={rows}
           keyExtractor={(row) => row.key}
-          renderItem={({ item }) => item.type === "group" ? <View style={styles.group}><Text style={styles.groupTitle}>{cwdName(item.cwd)} · {item.count}</Text><Text style={styles.groupPath} numberOfLines={1}>{item.cwd}</Text></View> : <HostSessionCard session={item.session} opening={opening === (item.session.targetKey ?? item.session.id)} onPress={() => void handleOpen(item.session)} />}
+          renderItem={({ item }) => item.type === "group" ? <View style={styles.group}><Text style={styles.groupTitle}>{cwdName(item.cwd)} · {item.count}</Text><Text style={styles.groupPath} numberOfLines={1}>{item.cwd}</Text></View> : <HostSessionCard session={item.session} opening={false} onPress={() => handleOpen(item.session)} />}
           contentContainerStyle={styles.list}
           keyboardShouldPersistTaps="handled"
           refreshing={false}
-          onRefresh={() => void loadFirstPage(true)}
-          onEndReached={() => void loadMore()}
+          onRefresh={() => { setOpenError(undefined); void list.refresh(); }}
+          onEndReached={() => void list.loadMore()}
           onEndReachedThreshold={0.35}
-          ListEmptyComponent={<View style={styles.center}><Text style={styles.centerText}>{t.noMatchingSessions}</Text></View>}
+          ListEmptyComponent={error ? null : <View style={styles.center}><Text style={styles.centerText}>{isConnected ? t.noMatchingSessions : connectionLabel}</Text></View>}
           ListFooterComponent={rows.length > 0 ? <View style={styles.footer}>{loadingMore && <ActivityIndicator color={theme.accent} />}<Text style={styles.footerText}>{loadedLabel}</Text></View> : null}
         />
       )}

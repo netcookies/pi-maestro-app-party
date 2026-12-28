@@ -42,6 +42,7 @@ const HOST_PROTOCOL_CAPABILITIES: ProtocolCapability[] = [
   "extension_ui",
   "monitor_read",
   "session_filter",
+  "session_list_scope",
   "execution_projection_read",
   "plan",
   "plan_refine",
@@ -1045,9 +1046,14 @@ export class MobileHostServer {
         }
 
         case "list_host_sessions": {
+          if (command.scope && !client.capabilities.includes("session_list_scope")) {
+            this.sendUnavailable(client, command, "capability_mismatch");
+            break;
+          }
           const list = await this.controller.application.query({
             kind: "session_list",
             options: {
+              ...(command.scope ? { scope: command.scope } : {}),
               ...(command.cwd ? { cwd: command.cwd } : {}),
               ...(command.query ? { query: command.query } : {}),
               ...(command.includeMonitor !== undefined ? { includeMonitor: command.includeMonitor } : {}),

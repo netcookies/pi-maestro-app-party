@@ -46,7 +46,7 @@ function formatTokens(n: number): string {
 
 export default function DashboardScreen({ active = true, onSelectTab }: { active?: boolean; onSelectTab?: (index: number) => void }) {
   const router = useRouter();
-  const { state, isConnected, connectionState, fetchSessionUsage, loadSessionHistory, cancelDialog, cancelPlan } = useHost();
+  const { state, isConnected, connectionState, fetchSessionUsage, cancelDialog, cancelPlan } = useHost();
   const { theme } = useTheme();
   const { t } = useI18n();
   const styles = React.useMemo(() => makeStyles(theme), [theme]);
@@ -54,9 +54,7 @@ export default function DashboardScreen({ active = true, onSelectTab }: { active
     selectDashboardTab(onSelectTab, index, route, (target) => router.push(target as "/host-sessions" | "/monitor" | "/settings"));
   };
   const [currentAskIndex, setCurrentAskIndex] = useState(0);
-  const [openingAsk, setOpeningAsk] = useState(false);
   const [currentPlanIndex, setCurrentPlanIndex] = useState(0);
-  const [openingPlan, setOpeningPlan] = useState(false);
 
   // Dashboard deliberately contains overview, Ask/Plan attention, and connection state only.
 
@@ -100,7 +98,7 @@ export default function DashboardScreen({ active = true, onSelectTab }: { active
   const canOpenPairing = connectionState === "disconnected";
 
   // 待处理 ask 弹窗投影（聚合 extension-ui 队列 pending 项，以及来自 monitor windows 的交互等待）
-  const pendingActionsReady = isSessionListHydrated(state.hostSessionList);
+  const pendingActionsReady = isConnected && state.hostSessionListFresh && isSessionListHydrated(state.hostSessionList);
   const pendingAsks = React.useMemo<PendingAskItem[]>(() => {
     const list: PendingAskItem[] = state.dialogs
       .filter((d) => d.status === "pending")
@@ -384,27 +382,15 @@ export default function DashboardScreen({ active = true, onSelectTab }: { active
 
             <View style={styles.askActionRow}>
               <TouchableOpacity
-                style={[styles.askApproveBtn, { backgroundColor: theme.buttonPrimary }, openingAsk && { opacity: 0.7 }]}
-                disabled={openingAsk}
-                onPress={async (e) => {
+                style={[styles.askApproveBtn, { backgroundColor: theme.buttonPrimary }]}
+                disabled={!pendingActionsReady}
+                onPress={(e) => {
                   e.stopPropagation?.();
-                  const targetAsk = pendingAsks[currentAskIndex];
-                  if (targetAsk) {
-                    setOpeningAsk(true);
-                    try {
-                      const targetKey = targetAsk.target ? sessionTargetKey(targetAsk.target) : undefined;
-                      if (!targetKey) return;
-                      await loadSessionHistory(targetAsk.sessionId, targetKey);
-                      router.push({ pathname: "/session", params: { id: targetAsk.sessionId, targetKey, from: "workbench" } });
-                    } catch {
-                      // 不携带 exact target 时禁止回退到可能相同 sessionId 的 sibling。
-                    } finally {
-                      setOpeningAsk(false);
-                    }
-                  }
+                  const ask = pendingAsks[currentAskIndex];
+                  if (ask?.target) router.push({ pathname: "/session", params: { id: ask.sessionId, targetKey: sessionTargetKey(ask.target), from: "workbench" } });
                 }}
               >
-                <Text style={styles.askBtnText}>{openingAsk ? "加载中…" : "查看会话与作答"}</Text>
+                <Text style={styles.askBtnText}>{t.openPendingAsk}</Text>
               </TouchableOpacity>
               <TouchableOpacity
                 style={[styles.askRejectBtn, { backgroundColor: theme.inputBg, borderColor: theme.border }]}
@@ -459,25 +445,15 @@ export default function DashboardScreen({ active = true, onSelectTab }: { active
             <Text style={styles.askDescText} numberOfLines={2}>{pendingPlans[currentPlanIndex].request.markdown.slice(0, 220)}</Text>
             <View style={styles.askActionRow}>
               <TouchableOpacity
-                style={[styles.askApproveBtn, { backgroundColor: theme.buttonPrimary }, openingPlan && { opacity: 0.7 }]}
-                disabled={openingPlan}
-                onPress={async (e) => {
+                style={[styles.askApproveBtn, { backgroundColor: theme.buttonPrimary }]}
+                disabled={!pendingActionsReady}
+                onPress={(e) => {
                   e.stopPropagation?.();
                   const entry = pendingPlans[currentPlanIndex];
-                  if (!entry) return;
-                  setOpeningPlan(true);
-                  const targetKey = sessionTargetKey(entry.target);
-                  try {
-                    await loadSessionHistory(entry.sessionId, targetKey);
-                  } catch {
-                    setOpeningPlan(false);
-                    return;
-                  }
-                  router.push({ pathname: "/session", params: { id: entry.sessionId, targetKey, from: "workbench" } });
-                  setOpeningPlan(false);
+                  if (entry) router.push({ pathname: "/session", params: { id: entry.sessionId, targetKey: sessionTargetKey(entry.target), from: "workbench" } });
                 }}
               >
-                <Text style={styles.askBtnText}>{openingPlan ? "加载中…" : "查看并处理计划"}</Text>
+                <Text style={styles.askBtnText}>{t.openPendingPlan}</Text>
               </TouchableOpacity>
               <TouchableOpacity
                 style={[styles.askRejectBtn, { backgroundColor: theme.inputBg, borderColor: theme.border }]}

@@ -54,6 +54,7 @@ export type ProtocolCapability =
   | "extension_ui"
   | "monitor_read"
   | "session_filter"
+  | "session_list_scope"
   | "execution_projection_read"
   | "plan"
   | "plan_refine"
@@ -304,6 +305,18 @@ export interface HostSessionSummary {
   /** 实时上下文用量（若处于活跃/已打开状态） */
   context?: SessionContextUsage | null;
   presentation?: SessionPresentation;
+}
+
+/** 省略时沿用旧协议，包含历史；指定范围时只查运行时投影。 */
+export type HostSessionListScope = "current" | "monitor";
+
+export const HISTORY_CHANGED = "history_changed" as const;
+
+export interface SessionHistoryPage {
+  items: TimelineItem[];
+  hasMore: boolean;
+  totalEntries: number;
+  historyAvailable?: boolean;
 }
 
 export interface HostSessionList {
@@ -800,7 +813,7 @@ export interface HerdrCloseResult {
 export type ClientCommandPayload =
   /** Deprecated compatibility envelope: Host always rejects it and never creates/attaches a session. */
   | { type: "open_session"; cwd: string; mode?: "create" | "continue"; sessionFile?: string; target?: SessionTargetIdentity }
-  | { type: "list_host_sessions"; cwd?: string; limit?: number; cursor?: string; query?: string; includeMonitor?: boolean; sessionIds?: string[]; latestForCwds?: string[] }
+  | { type: "list_host_sessions"; scope?: HostSessionListScope; cwd?: string; limit?: number; cursor?: string; query?: string; includeMonitor?: boolean; sessionIds?: string[]; latestForCwds?: string[] }
   | { type: "launch_pi_session"; cwd: string; label?: string; runtime?: HerdrRuntime; /** 历史 JSONL 绝对路径；Host realpath 验证后拼 --session */ resumeSessionRef?: string }
   | { type: "get_herdr_status" }
   | { type: "get_herdr_settings" }
@@ -1055,7 +1068,8 @@ export function isClientCommand(value: unknown): value is ClientCommand {
     case "open_session":
       return isString(value.cwd) && optionalEnum(value.mode, "create", "continue") && optionalString(value.sessionFile);
     case "list_host_sessions":
-      return optionalString(value.cwd) && optionalFiniteNumber(value.limit) && optionalString(value.cursor)
+      return optionalEnum(value.scope, "current", "monitor") && (value.scope === undefined || value.includeMonitor === undefined)
+        && optionalString(value.cwd) && optionalFiniteNumber(value.limit) && optionalString(value.cursor)
         && optionalString(value.query) && (value.includeMonitor === undefined || typeof value.includeMonitor === "boolean")
         && optionalStringArray(value.sessionIds) && optionalStringArray(value.latestForCwds);
     case "get_maestro_settings":
