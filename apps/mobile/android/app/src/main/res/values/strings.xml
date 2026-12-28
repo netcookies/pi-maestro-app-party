@@ -1,5 +1,9 @@
 <resources>
   <string name="app_name">Maestro Mobile</string>
+  <string name="background_guard_channel">Background activity</string>
+  <string name="background_guard_channel_description">Keeps Maestro Mobile running in the background when possible</string>
+  <string name="background_guard_status">Maestro Mobile is running in the background</string>
+  <string name="background_guard_stop">Stop</string>
   <string name="expo_splash_screen_resize_mode" translatable="false">contain</string>
   <string name="expo_splash_screen_status_bar_translucent" translatable="false">false</string>
 </resources>

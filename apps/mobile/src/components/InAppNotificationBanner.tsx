@@ -1,175 +1,80 @@
-import React, { useEffect, useRef, useState } from "react";
-import {
-  Animated,
-  PanResponder,
-  StyleSheet,
-  Text,
-  TouchableOpacity,
-  View,
-} from "react-native";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Animated, Pressable, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useRouter } from "expo-router";
-import { useTheme, hexToRgba } from "../theme";
+import { useTheme, hexToRgba, MIUIX_RADIUS, MIUIX_SPACE, MIUIX_TYPE } from "../theme";
 import { useI18n } from "../i18n";
+import { inboxStrings } from "../inbox-strings";
+import { useDecisionInbox } from "../decision-inbox";
 import { onInAppBanner, type InAppBannerPayload } from "../notifications";
+import { LineIcon } from "./LineIcon";
 
 export function InAppNotificationBanner() {
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
-  const router = useRouter();
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const copy = inboxStrings[lang];
+  const { openBanner } = useDecisionInbox();
   const [banner, setBanner] = useState<InAppBannerPayload | null>(null);
-
-  const translateY = useRef(new Animated.Value(-120)).current;
   const opacity = useRef(new Animated.Value(0)).current;
-  const hideTimer = useRef<NodeJS.Timeout | undefined>(undefined);
+  const hideTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  const dismiss = () => {
+  const dismiss = useCallback(() => {
     if (hideTimer.current) clearTimeout(hideTimer.current);
-    Animated.parallel([
-      Animated.timing(translateY, { toValue: -120, duration: 250, useNativeDriver: true }),
-      Animated.timing(opacity, { toValue: 0, duration: 200, useNativeDriver: true }),
-    ]).start(() => setBanner(null));
-  };
+    opacity.stopAnimation();
+    setBanner(null);
+  }, [opacity]);
 
   useEffect(() => {
-    return onInAppBanner((payload) => {
-      if (!payload) {
-        dismiss();
-        return;
-      }
-      if (hideTimer.current) clearTimeout(hideTimer.current);
+    const unsubscribe = onInAppBanner((payload) => {
+      dismiss();
+      if (!payload) return;
       setBanner(payload);
-
-      // 下滑展示动画
-      translateY.setValue(-100);
       opacity.setValue(0);
-      Animated.parallel([
-        Animated.spring(translateY, { toValue: 0, friction: 8, tension: 50, useNativeDriver: true }),
-        Animated.timing(opacity, { toValue: 1, duration: 200, useNativeDriver: true }),
-      ]).start();
-
-      // 4.5 秒后自动收起
-      hideTimer.current = setTimeout(() => {
-        dismiss();
-      }, 4500);
+      Animated.timing(opacity, { toValue: 1, duration: 170, useNativeDriver: true }).start();
+      hideTimer.current = setTimeout(dismiss, 5500);
     });
-  }, []);
-
-  const panResponder = useRef(
-    PanResponder.create({
-      onMoveShouldSetPanResponder: (_, gesture) => gesture.dy < -6,
-      onPanResponderRelease: (_, gesture) => {
-        if (gesture.dy < -10) {
-          dismiss();
-        }
-      },
-    }),
-  ).current;
+    return () => {
+      unsubscribe();
+      if (hideTimer.current) clearTimeout(hideTimer.current);
+      opacity.stopAnimation();
+    };
+  }, [dismiss, opacity]);
 
   if (!banner) return null;
-
-  const isAsk = banner.type === "ask";
-  const isError = banner.type === "error";
-  const bannerTitle = banner.title || (isError ? t.connectionError : isAsk ? t.askTitle : t.notificationSettledTitle);
-
+  const label = banner.kind ? copy.kind[banner.kind] : t.connectionError;
+  const tone = banner.type === "error" ? theme.error : banner.type === "settled" ? theme.success
+    : banner.type === "wait" ? theme.warning : theme.accent;
+  const title = banner.title || label;
+  const { pointer } = banner;
   return (
-    <Animated.View
-      {...panResponder.panHandlers}
-      style={[
-        styles.wrapper,
-        {
-          top: insets.top + 6,
-          transform: [{ translateY }],
-          opacity,
-        },
-      ]}
-      pointerEvents="box-none"
-    >
-      <TouchableOpacity
-        activeOpacity={0.92}
-        style={[
-          styles.container,
-          {
-            backgroundColor: theme.cardBg ?? "#FFFFFF",
-            borderColor: isError ? theme.error : isAsk ? theme.accent : theme.success,
-            shadowColor: "#000",
-          },
-        ]}
-        onPress={() => {
-          dismiss();
-          if (banner.sessionId) router.push({ pathname: "/session", params: { id: banner.sessionId } });
-        }}
-      >
-        <View style={styles.content}>
-          <View style={styles.headerRow}>
-            <View
-              style={[
-                styles.badge,
-                {
-                  backgroundColor: isError ? hexToRgba(theme.error, 0.16) : isAsk ? hexToRgba(theme.accent, 0.16) : hexToRgba(theme.success, 0.16),
-                },
-              ]}
-            >
-              <Text style={[styles.badgeText, { color: isError ? theme.error : isAsk ? theme.accent : theme.success }]}>
-                {isError ? t.connectionError : isAsk ? t.askTitle : t.notificationSettledTitle}
-              </Text>
-            </View>
-            <Text style={[styles.title, { color: theme.text }]} numberOfLines={1}>
-              {bannerTitle}
-            </Text>
+    <Animated.View style={[styles.wrapper, { top: insets.top + MIUIX_SPACE.xs, opacity }]} pointerEvents="box-none">
+      <View style={[styles.card, { backgroundColor: theme.cardBg, borderColor: tone }]}>
+        <Pressable style={styles.content} disabled={!pointer} accessibilityLiveRegion="polite"
+          accessibilityRole={pointer ? "button" : "text"} accessibilityLabel={`${label}. ${title}. ${banner.body}`}
+          accessibilityHint={pointer ? copy.openDetails : undefined}
+          onPress={() => { dismiss(); if (pointer) openBanner(pointer); }}>
+          <View style={styles.heading}>
+            <Text style={[styles.badge, { color: tone, backgroundColor: hexToRgba(tone, 0.14) }]}>{label}</Text>
+            {title !== label ? <Text style={[styles.title, { color: theme.text }]} numberOfLines={1}>{title}</Text> : null}
           </View>
-          <Text style={[styles.body, { color: theme.muted }]} numberOfLines={2}>
-            {banner.body}
-          </Text>
-        </View>
-      </TouchableOpacity>
+          {banner.body ? <Text style={[styles.body, { color: theme.muted }]} numberOfLines={2}>{banner.body}</Text> : null}
+        </Pressable>
+        <Pressable accessibilityRole="button" accessibilityLabel={copy.closeBanner} onPress={dismiss} style={styles.close}>
+          <LineIcon name="x" size={18} color={theme.muted} />
+        </Pressable>
+      </View>
     </Animated.View>
   );
 }
 
 const styles = StyleSheet.create({
-  wrapper: {
-    position: "absolute",
-    left: 16,
-    right: 16,
-    zIndex: 9999,
-  },
-  container: {
-    borderRadius: 16,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderWidth: 1.5,
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.16,
-    shadowRadius: 14,
-    elevation: 8,
-  },
-  content: {
-    flex: 1,
-  },
-  headerRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    marginBottom: 4,
-  },
-  badge: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 6,
-    marginRight: 8,
-  },
-  badgeText: {
-    fontSize: 11,
-    fontWeight: "700",
-  },
-  title: {
-    fontSize: 14,
-    fontWeight: "700",
-    flex: 1,
-  },
-  body: {
-    fontSize: 13,
-    lineHeight: 18,
-  },
+  wrapper: { position: "absolute", left: MIUIX_SPACE.lg, right: MIUIX_SPACE.lg, zIndex: 9_999 },
+  card: { flexDirection: "row", alignItems: "center", borderRadius: MIUIX_RADIUS.lg, borderWidth: 1, shadowColor: "#000",
+    shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.14, shadowRadius: 12, elevation: 8 },
+  content: { flex: 1, minWidth: 0, minHeight: 44, justifyContent: "center", padding: MIUIX_SPACE.md },
+  heading: { flexDirection: "row", alignItems: "center", gap: MIUIX_SPACE.xs },
+  badge: { paddingHorizontal: MIUIX_SPACE.xs, paddingVertical: 2, borderRadius: MIUIX_RADIUS.sm, fontSize: MIUIX_TYPE.footnote2, fontWeight: "700" },
+  title: { flex: 1, fontSize: MIUIX_TYPE.body2, fontWeight: "700" },
+  body: { marginTop: MIUIX_SPACE.xs, fontSize: MIUIX_TYPE.footnote1 },
+  close: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
 });

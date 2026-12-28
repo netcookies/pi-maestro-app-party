@@ -33,12 +33,18 @@ export function isCurrentSessionSummary(session: HostSessionSummary): boolean {
     && session.presentation?.visibility === "session_list";
 }
 
+export const MAX_SESSION_LIST_ROWS = 5_000;
+export const MAX_AUTO_EMPTY_SESSION_PAGES = 3;
+const MAX_SESSION_LIST_CURSORS = 512;
+
 export interface HostSessionPageState {
   sessions: HostSessionSummary[];
   nextCursor?: string;
   hasMore: boolean;
   total?: number;
   revision?: number;
+  /** 已停止继续收集，不代表 Host 上没有更多会话。 */
+  limited?: true;
 }
 
 export function mergeSessionPresentation<T extends { presentation?: SessionPresentation }>(
@@ -112,14 +118,20 @@ export function mergeHostSessionPage(
   current: HostSessionSummary[],
   response: HostSessionList,
   reset: boolean,
+  maxRows = Infinity,
 ): HostSessionPageState {
-  const merged = reset ? [] : [...current];
+  const merged = reset ? [] : current.slice(0, maxRows);
   const indexes = new Map(merged.map((session, index) => [hostSessionRowKey(session), index]));
+  let limited = !reset && current.length > maxRows;
 
   for (const session of response.sessions) {
     const key = hostSessionRowKey(session);
     const index = indexes.get(key);
     if (index === undefined) {
+      if (merged.length >= maxRows) {
+        limited = true;
+        break;
+      }
       indexes.set(key, merged.length);
       merged.push(session);
     } else if ((merged[index].summaryRevision ?? 0) <= (session.summaryRevision ?? 0)) {
@@ -127,11 +139,10 @@ export function mergeHostSessionPage(
     }
   }
 
-  // Older Hosts omit every pagination field and have already returned the full list.
+  // 旧 Host 省略分页字段；达到客户端上限也不能当成完整结果。
   const paginated = typeof response.hasMore === "boolean";
-  const nextCursor = paginated && response.hasMore && response.nextCursor
-    ? response.nextCursor
-    : undefined;
+  limited ||= merged.length >= maxRows && response.hasMore === true;
+  const nextCursor = !limited && response.hasMore ? response.nextCursor : undefined;
 
   return {
     sessions: merged,
@@ -139,6 +150,7 @@ export function mergeHostSessionPage(
     hasMore: Boolean(nextCursor),
     total: paginated ? response.total : undefined,
     revision: merged.reduce((max, session) => Math.max(max, session.presentation?.revision ?? 0), 0) || undefined,
+    ...(limited ? { limited: true } : {}),
   };
 }
 
@@ -156,10 +168,15 @@ function applySummaryPatch(session: HostSessionSummary, patch: SessionSummaryPat
   // reset 结束上一轮运行时投影，应用新值前清除旧指标。
   const base = patch.reset
     ? (({ activeSince: _activeSince, lastActivityAt: _lastActivityAt, messageCount: _messageCount,
-        usage: _usage, totalTokens: _totalTokens, cost: _cost, context: _context, ...withoutStale } = session) => withoutStale)(session)
+        usage: _usage, totalTokens: _totalTokens, cost: _cost, context: _context,
+        lastMessage: _lastMessage, lastUserMessageAt: _lastUserMessageAt, desktopInputAt: _desktopInputAt,
+        ...withoutStale } = session) => withoutStale)(session)
     : session;
   return {
     ...base,
+    ...(patch.lastMessage !== undefined ? { lastMessage: patch.lastMessage } : {}),
+    ...(patch.lastUserMessageAt !== undefined ? { lastUserMessageAt: patch.lastUserMessageAt } : {}),
+    ...(patch.desktopInputAt !== undefined ? { desktopInputAt: patch.desktopInputAt } : {}),
     ...(patch.runtimeStatus !== undefined ? { runtimeStatus: patch.runtimeStatus } : {}),
     ...(patch.activeSince !== undefined ? (patch.activeSince === null ? { activeSince: undefined } : { activeSince: patch.activeSince }) : {}),
     ...(patch.lastActivityAt !== undefined ? { lastActivityAt: patch.lastActivityAt, updatedAt: patch.lastActivityAt } : {}),
@@ -272,10 +289,13 @@ function liveListSnapshot(snapshot: ListSnapshot | undefined, context: ListConte
 /** 各列表按连接分别保留未筛选及最近一次筛选的分页进度。 */
 export function useHostSessionPages({
   scope, filter, active, connected, connectionGeneration, roleRevision,
-  patches, listHostSessions, startupList, startupListFresh,
+  patches, listHostSessions, startupList, startupListFresh, includeSession, localView,
 }: {
   scope?: HostSessionListScope;
   filter?: SessionFilter;
+  /** 本机归档/未读等视图复用同一服务端分页，不影响游标身份。 */
+  includeSession?: (session: HostSessionSummary) => boolean;
+  localView?: string;
   active: boolean;
   connected: boolean;
   connectionGeneration: number;
@@ -302,6 +322,7 @@ export function useHostSessionPages({
   const latestRef = useRef({ patches, listHostSessions });
   const contextRef = useRef<ListContext>(undefined);
   const startupRef = useRef<{ list: HostSessionList; connection: ListConnection; roleRevision?: string }>(undefined);
+  const autoScan = useRef<{ context: ListContext; localView?: string; count: number }>(undefined);
 
   const saveSnapshots = useCallback((next: ListSnapshots) => {
     snapshotsRef.current = next;
@@ -350,12 +371,19 @@ export function useHostSessionPages({
   }, [connection, connectionGeneration, patches, roleRevision, saveSnapshots]);
 
   const installPage = useCallback((response: HostSessionList, previous?: ListSnapshot, cursor?: string) => {
-    const page = mergeHostSessionPage(previous?.page.sessions ?? [], response, cursor === undefined);
+    const page = mergeHostSessionPage(previous?.page.sessions ?? [], response, cursor === undefined,
+      scope === "monitor" ? undefined : MAX_SESSION_LIST_ROWS);
     page.sessions = applyHostSessionSummaryPatches(page.sessions, latestRef.current.patches);
     const usedCursors = new Set(previous?.usedCursors);
     if (cursor) usedCursors.add(cursor);
+    if (scope !== "monitor" && page.hasMore && usedCursors.size >= MAX_SESSION_LIST_CURSORS) {
+      page.limited = true;
+      page.nextCursor = undefined;
+      page.hasMore = false;
+    }
+    if (!cursor) autoScan.current = undefined;
     saveSnapshots({ ...snapshotsRef.current, [context.slot]: { context, page, usedCursors } });
-  }, [context, saveSnapshots]);
+  }, [context, saveSnapshots, scope]);
 
   const request = useCallback(async (nextPage: boolean, manual = false) => {
     if (!active || !connected || contextRef.current !== context) return;
@@ -400,18 +428,41 @@ export function useHostSessionPages({
 
   const snapshot = snapshotFor(snapshots, context);
   const live = liveListSnapshot(snapshot, context);
-  const sessions = useMemo(() => {
-    const rows = snapshot?.page.sessions ?? (startup ? applyHostSessionSummaryPatches(startup.sessions, patches) : []);
+  const scopeSessions = useMemo(() => {
+    const rows = snapshot?.page.sessions ?? (startup ? applyHostSessionSummaryPatches(startup.sessions.slice(0, MAX_SESSION_LIST_ROWS), patches) : []);
     if (scope === "monitor") return filterSessionsByVisibility(rows, "monitor_tab");
     const filtered = filterSessionSummaries(rows, filter);
     return scope === "current" ? filtered.filter(isCurrentSessionSummary) : filtered;
   }, [snapshot?.page.sessions, startup, patches, filter, scope]);
+  const sessions = useMemo(() => includeSession ? scopeSessions.filter(includeSession) : scopeSessions, [includeSession, scopeSessions]);
+  const projectCwds = useMemo(() => {
+    const result = new Set<string>();
+    if (scope === "monitor") return result;
+    for (const entry of Object.values(snapshots)) {
+      if (entry.context.connection.generation !== connectionGeneration) continue;
+      for (const session of entry.page.sessions) if (session.cwd) result.add(session.cwd);
+    }
+    if (scope === "current" && startupListFresh && startupList) {
+      for (let i = 0; i < Math.min(startupList.sessions.length, MAX_SESSION_LIST_ROWS); i++) {
+        const cwd = startupList.sessions[i]?.cwd;
+        if (cwd) result.add(cwd);
+      }
+    }
+    return result;
+  }, [connectionGeneration, scope, snapshots, startupList, startupListFresh]);
   const currentOperation = operation?.context === context ? operation : undefined;
-  const autoPage = active && !!live?.page.nextCursor && (scope === "monitor" || sessions.length === 0);
+  const hasMore = active && Boolean(live?.page.nextCursor);
+  const autoPage = hasMore && (scope === "monitor" || sessions.length === 0);
   useEffect(() => {
-    // 旧 Host 混合分页可能连续多页都没有 Monitor 或符合本地筛选的会话。
-    if (autoPage && !currentOperation) void request(true);
-  }, [autoPage, currentOperation, live?.page.nextCursor, request]);
+    if (autoScan.current?.context !== context || autoScan.current?.localView !== localView || sessions.length > 0) {
+      autoScan.current = { context, localView, count: 0 };
+    }
+    if (!autoPage || currentOperation) return;
+    // 本机筛选可在加载多页后才有命中；每次只自动推进少量空页，之后留下继续入口。
+    if (scope !== "monitor" && autoScan.current.count >= MAX_AUTO_EMPTY_SESSION_PAGES) return;
+    autoScan.current.count++;
+    void request(true);
+  }, [autoPage, context, currentOperation, live?.page.nextCursor, localView, request, scope, sessions.length]);
 
   const canOpen = useCallback((session: HostSessionSummary) => {
     if (!active || contextRef.current !== context) return false;
@@ -420,12 +471,13 @@ export function useHostSessionPages({
   }, [active, context]);
 
   return {
-    context, sessions, canOpen,
+    context, sessions, canOpen, hasMore, projectCwds,
+    limited: snapshot?.page.limited === true || (!snapshot && (startup?.sessions.length ?? 0) > MAX_SESSION_LIST_ROWS),
     total: snapshot?.page.sessions.length === sessions.length ? snapshot?.page.total : undefined,
     failed: currentOperation?.failed === true,
     loading: active && connected && !live && !currentOperation?.failed,
     refreshing: currentOperation !== undefined && !currentOperation.failed && !currentOperation.cursor,
-    loadingMore: currentOperation ? currentOperation.cursor !== undefined && !currentOperation.failed : autoPage,
+    loadingMore: currentOperation !== undefined && currentOperation.cursor !== undefined && !currentOperation.failed,
     refresh: () => request(false, true),
     loadMore: () => request(true),
     retry: () => request(currentOperation?.cursor !== undefined, true),

@@ -1,16 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState, useMemo } from "react";
 import {
-  View, Text, StyleSheet, FlatList, TextInput, TouchableOpacity, Pressable, KeyboardAvoidingView, Platform, ActivityIndicator,
-  Animated, AccessibilityInfo, LayoutAnimation, UIManager, PanResponder, Dimensions, ScrollView, Modal,
+  View, Text, StyleSheet, FlatList, TextInput, TouchableOpacity, KeyboardAvoidingView, Platform, ActivityIndicator,
+  AppState as NativeAppState, AccessibilityInfo, LayoutAnimation, UIManager, Dimensions, ScrollView, Modal,
 } from "react-native";
 import * as Clipboard from "expo-clipboard";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { useHost, herdrCloseOutcome } from "../src/store";
 import { useTheme, MIUIX_RADIUS, MIUIX_TYPE, MIUIX_SPACE, hexToRgba } from "../src/theme";
 import { getConfig, loadConfig } from "../src/config";
 import { LineIcon } from "../src/components/LineIcon";
 import { useI18n } from "../src/i18n";
-import { hapticImpactLight, hapticImpactMedium, hapticNotificationSuccess } from "../src/utils/haptics";
+import { hapticNotificationSuccess } from "../src/utils/haptics";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { sessionTargetKey, type DesktopPlanResponse, type SessionTargetIdentity, type TimelineItem } from "@maestro-mobile/shared";
 import type { MobilePlanRefineAction } from "@maestro-mobile/mobile-sdk/protocol";
@@ -22,13 +22,6 @@ import { isRefiningPlanVisible, shouldClearRefiningPlan } from "../src/plan-refi
 import { PlanSurface } from "../src/components/PlanSurface";
 import { selectActiveAskWizard, buildAskWizardPayload } from "../src/ask-wizard";
 import { setActiveViewingSession } from "../src/notifications";
-import { InlineImage } from "../src/components/InlineImage";
-import { CollapsibleTool } from "../src/components/CollapsibleTool";
-import { SessionErrorBlock } from "../src/components/SessionErrorBlock";
-import { ChatMarkdown } from "../src/components/chat/ChatMarkdown";
-import { splitImageSegments } from "../src/image-paths";
-import { collectImagePaths } from "../src/tool-images";
-import { isSystemContinuationPrompt } from "../src/notice";
 import { ChatComposer } from "../src/components/ChatComposer";
 import { pickImagesFromLibrary } from "../src/image-picker";
 import { useSessionDraft, draftScopeKey } from "../src/drafts";
@@ -57,19 +50,23 @@ import {
   type ExecutionSectionKey,
 } from "../src/execution-presentation";
 import { SpringBottomSheet } from "../src/components/SpringBottomSheet";
-import { buildTimelineRows, type TimelineRow } from "../src/timeline-rows";
-import { ToolCallGroup } from "../src/components/ToolCallGroup";
-import { isSessionDetailHydrated, shouldFollowBottomAfterViewportResize } from "../src/session-detail-state";
+import { buildTimelineRows, timelineRowContains, timelineRowKey, type TimelineRow } from "../src/timeline-rows";
+import { findReaderRequestItem, isSessionDetailHydrated, readerAskTimeline } from "../src/session-detail-state";
 import { sessionTargetKeyForRoute } from "../src/session-navigation";
+import { readerStrings } from "../src/reader-strings";
+import { useSessionReader, type ReaderWindow } from "../src/use-session-reader";
+import { useReaderViewport } from "../src/use-reader-viewport";
+import { ReaderExpansion } from "../src/reader-expansion";
+import { ReaderTimelineRow } from "../src/components/ReaderTimelineRow";
+import { ReaderPageButton, SessionReaderControls } from "../src/components/SessionReaderControls";
+import { startupCacheIdentity } from "../src/mobile-startup-cache";
 
 // Android 需显式开启 LayoutAnimation（模块加载时一次性开启，置于组件外）
 if (Platform.OS === "android" && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
 }
 
-/** 加载更早按钮的虚拟行 id（独立于 TimelineItem 类型，不再 as 欺骗） */
-const LOAD_MORE_ID = "__load_more__";
-type ListRow = TimelineRow | { type: "load_more"; id: typeof LOAD_MORE_ID };
+const EMPTY_TIMELINE: TimelineItem[] = [];
 
 function modelIdOf(value: unknown): string | undefined {
   if (typeof value === "string" && value.length > 0) return value;
@@ -87,16 +84,32 @@ function modelNameOf(value: unknown): string | undefined {
 }
 
 export default function SessionScreen() {
-  const { id, targetKey, from, model: paramModel } = useLocalSearchParams<{ id: string; targetKey?: string; from?: string; model?: string }>();
+  const { id, targetKey, from, model: paramModel, anchor, requestId } = useLocalSearchParams<{
+    id: string; targetKey?: string; from?: string; model?: string; anchor?: string; requestId?: string;
+  }>();
   const router = useRouter();
-  const { state, hostUrl, sendPrompt, followUp, sendAbort, controlGoal, answerDialog, cancelDialog, respondPlan, cancelPlan, supportsRefine, refineState, refineTarget, sendRefineAction, selectSessionTarget, loadSessionHistory, loadMoreHistory, searchHistory, setThinking, listSkills, listModels, isConnected, connectionState, lastError, clearError: dispatchLocalError, getHerdrSettings, getHerdrStatus, launchPiSession, closeHerdrSession, supportsHerdrSessionClose } = useHost();
+  const {
+    state, hostUrl, token, sendPrompt, followUp, sendAbort, controlGoal, answerDialog, cancelDialog, respondPlan, cancelPlan,
+    supportsRefine, refineState, refineTarget, sendRefineAction, selectSessionTarget, loadSessionHistory, loadMoreHistory,
+    searchHistory, setThinking, listSkills, listModels, isConnected, connectionState, lastError, clearError: dispatchLocalError,
+    getHerdrSettings, getHerdrStatus, launchPiSession, closeHerdrSession, supportsHerdrSessionClose,
+    supportsSessionWindows, setSessionReader, readSessionWindow, applySessionWindow, searchMessages, readToolBody,
+  } = useHost();
   const { theme } = useTheme();
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const words = readerStrings(lang);
   const cfg = getConfig();
   const insets = useSafeAreaInsets();
   const selectedTargetKey = sessionTargetKeyForRoute(targetKey, state.activeSessionTargets.get(id ?? ""));
-  const selectedTargetKeyRef = useRef(selectedTargetKey);
-  selectedTargetKeyRef.current = selectedTargetKey;
+  const readerScope = useMemo(() => {
+    const identity = startupCacheIdentity(hostUrl, token);
+    return JSON.stringify([identity.hostUrl, identity.tokenFingerprint, id, selectedTargetKey]);
+  }, [hostUrl, token, id, selectedTargetKey]);
+  const [focused, setFocused] = useState(false);
+  const [inForeground, setInForeground] = useState(NativeAppState.currentState === "active");
+  const exactRequestKey = JSON.stringify([readerScope, requestId]);
+  const [dismissedRequestKey, setDismissedRequestKey] = useState<string>();
+  const requestedInteraction = dismissedRequestKey === exactRequestKey ? undefined : requestId;
   const followUpNoticeTargetKey = id && selectedTargetKey ? JSON.stringify([id, selectedTargetKey]) : undefined;
   const followUpNoticeTargetKeyRef = useRef(followUpNoticeTargetKey);
   followUpNoticeTargetKeyRef.current = followUpNoticeTargetKey;
@@ -244,32 +257,25 @@ export default function SessionScreen() {
     } catch {}
   }, [reduceMotion]);
 
-  // 统一的 FAB（回到底部向下箭头）显示状态判定逻辑
-  const updateFabState = useCallback((y: number, contentH: number, viewH: number) => {
-    if (contentH <= 0 || viewH <= 0) return;
-    const maxY = contentH - viewH;
-    const atBottom = y >= maxY - cfg.stickBottomTolerance;
-    stickToBottom.current = atBottom;
-    const nextFab = !atBottom && maxY > 20;
-    if (showFabRef.current !== nextFab) {
-      showFabRef.current = nextFab;
-      animateLayout();
-      setShowFab(nextFab);
-    }
-  }, [cfg.stickBottomTolerance, animateLayout]);
-
   // 优化项 1 落地：FloatingToolBar 状态回显与操作
   const [planMode, setPlanMode] = useState("YOLO");
   const [actionSheetType, setActionSheetType] = useState<"think" | "plan" | null>(null);
 
-  // 配置加载与当前会话通知状态由详情页负责；历史快照在 timeline 尚未预加载时才补拉。
+  useEffect(() => { void loadConfig(); }, []);
   useEffect(() => {
-    void loadConfig();
-    if (id) setActiveViewingSession(id);
+    const sub = NativeAppState.addEventListener("change", (value) => setInForeground(value === "active"));
+    return () => sub.remove();
+  }, []);
+  useFocusEffect(useCallback(() => {
+    setFocused(true);
+    selectSessionTarget(id ?? null, selectedTargetKey);
+    setActiveViewingSession(id ?? null, selectedTargetKey);
     return () => {
+      setFocused(false);
+      selectSessionTarget(null);
       setActiveViewingSession(null);
     };
-  }, [id]);
+  }, [id, selectedTargetKey, selectSessionTarget]));
 
   const openModelPicker = () => {
     if (control?.mode !== "desktop_plugin") return;
@@ -318,56 +324,16 @@ export default function SessionScreen() {
   const [historyRetry, setHistoryRetry] = useState(0);
   const historyRequestKey = `${id ?? ""}:${selectedTargetKey ?? targetKey ?? ""}:${state.connectionGeneration}`;
   const historyStartedRef = useRef("");
-  const [loadingMore, setLoadingMore] = useState(false);
-  const hasMore = history?.hasMore ?? false;
-  const [failedPageKey, setFailedPageKey] = useState<string>();
-  const listRef = useRef<FlatList<ListRow>>(null);
-  // 是否跟随底部（新消息到达时自动滚到底）。用户向上滚动后置 false。
-  const stickToBottom = useRef(true);
-  // 最近一次 onScroll 的 offset（懒加载 prepend 后恢复位置用）
-  const lastScrollY = useRef(0);
-  const loadCooldownUntil = useRef(0);
-  // 程序化滚动期间忽略中间 onScroll，避免 FAB 在动画未结束时重新出现。
-  const programmaticScrollGeneration = useRef(0);
-  const programmaticScrollActive = useRef(false);
-  const programmaticScrollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // FAB 显示状态（不在底部附近时显示）；ref 用于滚动回调判断真实变化，避免反复调度 LayoutAnimation
-  const [showFab, setShowFab] = useState(false);
-  const showFabRef = useRef(false);
-  // composer 实测高度 → FAB 动态预留
   const [composerHeight, setComposerHeight] = useState(0);
-  // streaming 呼吸点（reduce-motion 时不启动循环）
-  const pulseOpacity = useRef(new Animated.Value(1)).current;
-  // 搜索状态
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searchResults, setSearchResults] = useState<{ index: number; text: string; kind: string }[]>([]);
-  const [searching, setSearching] = useState(false);
-  const [searchTotal, setSearchTotal] = useState(0);
   // ChatComposer 状态（store listSkills 返回 {name, description} 对象列表）
   const [availableSkills, setAvailableSkills] = useState<{ name: string; description?: string }[]>([]);
   const [refiningPlan, setRefiningPlan] = useState<PlanEntry | undefined>();
   const [currentModelId, setCurrentModelId] = useState<string | undefined>(modelIdOf(resolvedModel));
-  // 复制反馈状态（记录被复制消息的 id）
-  const [copiedId, setCopiedId] = useState<string | null>(null);
   // 选中文本抽屉状态（存放当前长按查看/选择的消息文本）
   const [selectionText, setSelectionText] = useState<string | null>(null);
+  useEffect(() => setSelectionText(null), [readerScope]);
 
   const displayModelName = modelNameOf(resolvedModel) ?? currentModelId ?? "Model";
-
-  const handleCopyMessage = useCallback(async (msgId: string, text: string) => {
-    if (!text) return;
-    try {
-      await Clipboard.setStringAsync(text);
-      void hapticNotificationSuccess();
-      setCopiedId(msgId);
-      setTimeout(() => {
-        setCopiedId((curr) => (curr === msgId ? null : curr));
-      }, 1500);
-    } catch (err) {
-      console.warn("Failed to copy message:", err);
-    }
-  }, []);
 
   const thinkLevel = session?.thinkingLevel ?? "xhigh";
 
@@ -378,55 +344,26 @@ export default function SessionScreen() {
       setCurrentModelId(curName);
     }
   }, [resolvedModel]);
-  const contentHeightBefore = useRef(0);
-  const pendingOffsetRestore = useRef(false);
-  // P2-8：FlatList onContentSizeChange/onScroll 记录的真实内容高度与视口高度
-  const lastContentHeight = useRef(0);
-  const viewportHeight = useRef(0);
-
-  const handleSearch = async () => {
-    const q = searchQuery.trim();
-    if (!q || !id) return;
-    setSearching(true);
-    try {
-      const r = await searchHistory(id, q, cfg.searchMaxResults, cfg.previewLength);
-      setSearchResults(r.matches);
-      setSearchTotal(r.totalEntries);
-    } catch {
-      setSearchResults([]);
-    } finally {
-      setSearching(false);
-    }
-  };
-
-  const jumpToResult = async (index: number) => {
-    // P2-8：RN ScrollView JS 侧没有 contentSize 属性（此前恒为 0 → 静默 no-op）。
-    // 用 onScroll/onContentSizeChange 记录的真实内容高度按比例定位。
-    if (searchTotal <= 0) return;
-    const ratio = Math.min(1, index / searchTotal);
-    const maxY = Math.max(0, lastContentHeight.current - viewportHeight.current);
-    if (maxY <= 0) return;
-    listRef.current?.scrollToOffset({ offset: ratio * maxY, animated: false });
-    animateLayout();
-    setSearchOpen(false);
-  };
-
   const styles = useMemo(() => makeStyles(theme), [theme]);
   const detailHydrated = isSessionDetailHydrated({
     targetKey: selectedTargetKey,
     targetProjectionReady,
     hasTimelineSnapshot: Boolean(history),
   });
-  const lastVisible = useRef<{ host: string; key: string; items: TimelineItem[] } | null>(null);
-  const liveTimeline = selectedTargetKey ? state.targetedTimelines.get(selectedTargetKey) : undefined;
+  const liveTimeline = (selectedTargetKey ? state.targetedTimelines.get(selectedTargetKey) : undefined) ?? EMPTY_TIMELINE;
+  const readerWindow = selectedTargetKey ? state.sessionWindows.get(selectedTargetKey) : undefined;
+  const lastVisible = useRef<{ scope: string; window: ReaderWindow } | null>(null);
   useEffect(() => {
-    if (detailHydrated && selectedTargetKey && liveTimeline) {
-      lastVisible.current = { host: hostUrl, key: selectedTargetKey, items: liveTimeline };
-    } else if (connectionState === "disconnected") lastVisible.current = null;
-  }, [detailHydrated, selectedTargetKey, liveTimeline, hostUrl, connectionState]);
-  const cached = !detailHydrated && connectionState === "reconnecting" && lastVisible.current?.host === hostUrl
-    && lastVisible.current.key === selectedTargetKey ? lastVisible.current.items : undefined;
-  const timeline = cached ?? liveTimeline ?? [];
+    if (detailHydrated) lastVisible.current = { scope: readerScope, window: readerWindow ?? { mode: "follow", items: liveTimeline } };
+    else if (connectionState !== "reconnecting") lastVisible.current = null;
+  }, [detailHydrated, readerScope, readerWindow, liveTimeline, connectionState]);
+  const cached = !detailHydrated && connectionState === "reconnecting" && lastVisible.current?.scope === readerScope
+    ? lastVisible.current.window : undefined;
+  const readingWindow = readerWindow ?? cached;
+  const timeline = readingWindow?.items ?? liveTimeline;
+  const statusPatch = selectedTargetKey ? state.sessionSummaryPatches.get(selectedTargetKey)?.patch : undefined;
+  const messageCount = statusPatch?.messageCount ?? session?.messageCount ?? 0;
+  const interactionReady = focused && isConnected && detailHydrated && !(statusPatch?.reset && statusPatch.runtimeStatus === "sleeping");
 
   useEffect(() => {
     followUpNoticeGeneration.current += 1;
@@ -440,15 +377,10 @@ export default function SessionScreen() {
     };
   }, [id, selectedTargetKey]);
 
-  useEffect(() => {
-    selectSessionTarget(id ?? null, selectedTargetKey);
-    return () => selectSessionTarget(null);
-  }, [id, selectedTargetKey, selectSessionTarget]);
-
   // 只有 exact target 已解析后才允许请求该 target 的历史；解析期间保持 loading，不能用旧 target 或 session 级 timeline 兜底。
   const shouldLoadHistory = !detailHydrated;
   useEffect(() => {
-    if (!isConnected || !id || !selectedTargetKey) {
+    if (!focused || !isConnected || !id || !selectedTargetKey) {
       historyStartedRef.current = "";
       setHistoryState("idle");
       return;
@@ -470,15 +402,35 @@ export default function SessionScreen() {
       controller.abort();
       if (historyStartedRef.current === historyRequestKey) historyStartedRef.current = "";
     };
-  }, [historyRequestKey, historyRetry, id, isConnected, loadSessionHistory, selectedTargetKey, shouldLoadHistory]);
+  }, [historyRequestKey, historyRetry, id, focused, isConnected, loadSessionHistory, selectedTargetKey, shouldLoadHistory]);
 
-  const timelineRows = useMemo(() => buildTimelineRows(timeline), [timeline]);
-  const statusPatch = selectedTargetKey ? state.sessionSummaryPatches.get(selectedTargetKey)?.patch : undefined;
-  const interactionReady = isConnected && detailHydrated && !(statusPatch?.reset && statusPatch.runtimeStatus === "sleeping");
-  const renderedRows = useMemo<ListRow[]>(
-    () => detailHydrated || cached ? (hasMore ? [{ type: "load_more", id: LOAD_MORE_ID }, ...timelineRows] : timelineRows) : [],
-    [cached, detailHydrated, hasMore, timelineRows],
-  );
+  const reader = useSessionReader({
+    scope: readerScope, connectionGeneration: state.connectionGeneration, target: history?.target, focused,
+    connected: isConnected, hydrated: detailHydrated, supportsWindows: supportsSessionWindows,
+    window: readingWindow, liveItems: liveTimeline, legacyHasMore: history?.hasMore ?? false, messageCount,
+    streaming: session?.runState === "streaming", routeAnchor: anchor,
+    unverifiedReplaySeq: selectedTargetKey ? state.sessionFileWindows.get(selectedTargetKey)?.unverifiedReplaySeq : undefined,
+    knownTailEnd: selectedTargetKey ? state.sessionFileWindows.get(selectedTargetKey)?.livePage?.end : undefined,
+    readSessionWindow, applySessionWindow, searchMessages, readToolBody, setSessionReader,
+    reloadSnapshot: (signal) => id && selectedTargetKey ? loadSessionHistory(id, selectedTargetKey, { signal }) : Promise.resolve(),
+    loadLegacyBefore: () => id && selectedTargetKey ? loadMoreHistory(id, selectedTargetKey, Math.min(cfg.historyPageSize, 200)) : Promise.resolve(null),
+    searchLegacy: (query) => id && selectedTargetKey ? searchHistory(id, query, cfg.searchMaxResults, cfg.previewLength) : Promise.resolve({ matches: [] }),
+  });
+  const highlighted = reader.location?.itemId;
+  const previousRows = useRef<{ scope: string; rows: TimelineRow[] }>({ scope: readerScope, rows: [] });
+  const renderedRows = useMemo(() => {
+    if (!detailHydrated && !cached) return [];
+    const rows = buildTimelineRows(timeline, reader.filter, previousRows.current.scope === readerScope ? previousRows.current.rows : [], highlighted);
+    previousRows.current = { scope: readerScope, rows };
+    return rows;
+  }, [detailHydrated, cached, timeline, reader.filter, readerScope, highlighted]);
+  const fileGeneration = readingWindow?.page?.generation;
+  const expansion = useMemo(() => new ReaderExpansion(), [readerScope, fileGeneration]);
+  const tail = timeline[timeline.length - 1];
+  const liveTail = liveTimeline[liveTimeline.length - 1];
+  const currentEnd = (!readingWindow?.page || readingWindow.page.end === readingWindow.page.totalEntries)
+    && (reader.mode === "follow" || (tail?.id === liveTail?.id && (reader.newCount === 0 || reader.checkedNewTail)));
+  const readerEnabled = focused && isConnected && detailHydrated;
   const [dismissedAskIds, setDismissedAskIds] = useState<Set<string>>(new Set());
 
   // 恢复已忽略或已完成的 ask 交互 ID，重启 app 后不重复弹出
@@ -504,11 +456,11 @@ export default function SessionScreen() {
     });
   }, []);
 
-  const isCurrentDialog = useCallback((entry: { request: { sessionId: string }; target?: Parameters<typeof sessionTargetKey>[0]; status: string }) =>
-    entry.request.sessionId === id && entry.status === "pending"
+  const isCurrentDialog = useCallback((entry: { request: { id: string; sessionId: string }; target?: Parameters<typeof sessionTargetKey>[0]; status: string }) =>
+    entry.request.sessionId === id && entry.status === "pending" && (!requestedInteraction || entry.request.id === requestedInteraction)
       && Boolean(selectedTargetKey)
       && Boolean(entry.target)
-      && sessionTargetKey(entry.target!) === selectedTargetKey, [id, selectedTargetKey]);
+      && sessionTargetKey(entry.target!) === selectedTargetKey, [id, requestedInteraction, selectedTargetKey]);
 
   const directDialog = useMemo(() => state.dialogs.find(isCurrentDialog), [state.dialogs, isCurrentDialog]);
 
@@ -517,9 +469,9 @@ export default function SessionScreen() {
   // same ask through both sources; the helper pairs both IDs to suppress duplicates.
   const shouldShowDetailLoading = !detailHydrated && historyState !== "error";
   const activeAskWizard = useMemo(() => interactionReady
-    ? selectActiveAskWizard(timeline, directDialog?.request, dismissedAskIds)
+    ? selectActiveAskWizard(readerAskTimeline(liveTimeline, requestedInteraction, history?.target), directDialog?.request, dismissedAskIds)
     : null,
-  [dismissedAskIds, directDialog, interactionReady, timeline]);
+  [dismissedAskIds, directDialog, history?.target, interactionReady, liveTimeline, requestedInteraction]);
 
   // TUI 先提交时，Host 会清掉 direct dialog，但 timeline 结果可能稍后才到。
   // 记住已配对的 timeline ID，避免 direct 清理后的短暂空窗重新弹出同一道题。
@@ -554,15 +506,15 @@ export default function SessionScreen() {
     }
 
     return null;
-  }, [activeAskWizard, directDialog, dismissedAskIds]);
+  }, [activeAskWizard, directDialog, dismissedAskIds, interactionReady]);
 
   const activePlan = useMemo(() => interactionReady && Boolean(selectedTargetKey) ? state.planRequests.find((entry) => entry.sessionId === id
-    && entry.status === "pending"
+    && entry.status === "pending" && (!requestedInteraction || entry.request.requestId === requestedInteraction)
     && Boolean(entry.target)
     && sessionTargetKey(entry.target) === selectedTargetKey) : undefined,
-  [id, interactionReady, selectedTargetKey, state.planRequests]);
+  [id, interactionReady, requestedInteraction, selectedTargetKey, state.planRequests]);
 
-  const isRefiningPlanMatching = isRefiningPlanVisible({
+  const isRefiningPlanMatching = interactionReady && (!requestedInteraction || refiningPlan?.request.requestId === requestedInteraction) && isRefiningPlanVisible({
     selectedTargetKey,
     refiningPlanTargetKey: refiningPlan?.target ? sessionTargetKey(refiningPlan.target) : undefined,
     refiningPlanRequestId: refiningPlan?.request.requestId,
@@ -573,8 +525,9 @@ export default function SessionScreen() {
     refineTarget && selectedTargetKey && sessionTargetKey(refineTarget) === selectedTargetKey,
   );
   const isLiveRefineMatching = Boolean(
-    refineState?.kind === "live"
+    interactionReady && refineState?.kind === "live"
     && isSameRefineTarget
+    && (!requestedInteraction || refineState.snapshot.planRequestId === requestedInteraction)
     && (!visiblePlan || (
       refineState.snapshot.revision === visiblePlan.request.revision
       && refineState.snapshot.planRequestId === visiblePlan.request.requestId
@@ -603,6 +556,37 @@ export default function SessionScreen() {
       setRefiningPlan(undefined);
     }
   }, [state.planRequests, refiningPlan, id, refineState, refineTarget, selectedTargetKey]);
+
+  // 通知落在精确请求：不能用同会话内另一条待处理请求替代。
+  const routedRequestVisible = Boolean(activeAskWizard || activeAskDialog || activePlan || isLiveRefineMatching || visiblePlan);
+  const requestItem = requestedInteraction && history?.target ? findReaderRequestItem(timeline, requestedInteraction, history.target) : undefined;
+  const locatedRequest = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!readerEnabled || !requestedInteraction || routedRequestVisible || !requestItem || locatedRequest.current === exactRequestKey || anchor) return;
+    locatedRequest.current = exactRequestKey;
+    reader.jumpToLoaded(requestItem);
+  }, [anchor, exactRequestKey, readerEnabled, reader.jumpToLoaded, requestItem, requestedInteraction, routedRequestVisible]);
+  const requestUnavailable = Boolean(readerEnabled && requestedInteraction && !routedRequestVisible && !requestItem);
+
+  const waitingForLocation = reader.waitingForRestore || reader.windowPending === "around";
+  const viewport = useReaderViewport({
+    scope: readerScope, rows: renderedRows, mode: waitingForLocation ? "reading" : reader.mode,
+    location: reader.location, tailRequest: reader.tailRequest,
+    // 恢复精确位置时，不能把暂存尾窗的首个可见行当成新的阅读锚点。
+    enabled: readerEnabled && inForeground && reader.preferences.ready && !waitingForLocation,
+    currentEnd, canMarkTail: reader.filter === "all" && !reader.windowPending && !reader.waitingForRestore
+      && !routedRequestVisible && !closeConfirmOpen && !executionDetailsOpen && !actionSheetType && !selectionText,
+    hasEarlier: reader.hasEarlier, hasLater: reader.hasLater, paging: Boolean(reader.windowPending), messageCount,
+    tailAnchor: tail?.anchor, generation: fileGeneration, bottomTolerance: cfg.stickBottomTolerance, pageThreshold: cfg.loadMoreThreshold,
+    setMode: reader.setMode, page: (direction) => void reader.edge(direction), recordVisible: reader.recordVisible,
+    persist: (anchor, atTail) => {
+      if (!history?.target) return;
+      if (atTail && !anchor && reader.local.readAnchor) reader.preferences.updateSession(history.target, { readAnchor: undefined });
+      reader.preferences.markRead(history.target, { anchor, atTail, messageCount, updatedAt: session?.updatedAt });
+    },
+    onExactScrollFailed: () => reader.notify("exactUnavailable"),
+  });
+  const { listRef, listKey, ...viewportProps } = viewport;
 
   const control = interactionReady ? session?.presentation?.control : undefined;
   const canPrompt = control?.canPrompt === true;
@@ -648,7 +632,8 @@ export default function SessionScreen() {
 
   const handlePlanResponse = (response: DesktopPlanResponse, target: Parameters<typeof sessionTargetKey>[0]) => {
     if (response.status === "decision" && response.decision.action === "refine") {
-      const entry = state.planRequests.find((item) => item.request.requestId === response.requestId && item.status === "pending");
+      const entry = state.planRequests.find((item) => item.request.requestId === response.requestId && item.status === "pending"
+        && sessionTargetKey(item.target) === sessionTargetKey(target));
       if (entry) setRefiningPlan(entry);
     } else {
       setRefiningPlan(undefined);
@@ -667,9 +652,6 @@ export default function SessionScreen() {
   const handlePlanCancel = (request: { requestId: string }, target: Parameters<typeof sessionTargetKey>[0]) => {
     cancelPlan(request.requestId, target);
   };
-
-  const fabBottom = insets.bottom + composerHeight + 16;
-
 
   // T7：运行态与可交互性完全来自会话状态与服务端 presentation.control，不再做窗口/PID/name 推断
   const isSessionStreaming = session?.runState === "streaming";
@@ -754,7 +736,7 @@ export default function SessionScreen() {
 
   // 活跃工作态感知：从用户发送消息开始，贯穿思考（thinking）、工具执行（tool）、模型流式输出，直到完整任务终结
   const [isTurnWorking, setIsTurnWorking] = useState(false);
-  const lastItem = timeline[timeline.length - 1];
+  const lastItem = liveTail;
 
   useEffect(() => {
     // 1. 若 Host 明确广播进入 streaming，或者本地处于发送中，必须保持工作中
@@ -803,31 +785,6 @@ export default function SessionScreen() {
 
   const isStreaming = Boolean(isTurnWorking || isSessionStreaming || sending);
 
-  const finishProgrammaticScroll = useCallback((generation: number, forceBottom: boolean) => {
-    if (!programmaticScrollActive.current || generation !== programmaticScrollGeneration.current) return;
-    programmaticScrollActive.current = false;
-    if (programmaticScrollTimer.current) {
-      clearTimeout(programmaticScrollTimer.current);
-      programmaticScrollTimer.current = null;
-    }
-    const contentH = lastContentHeight.current;
-    const viewH = viewportHeight.current;
-    if (contentH <= 0 || viewH <= 0) return;
-    const maxY = Math.max(0, contentH - viewH);
-    if (forceBottom) listRef.current?.scrollToEnd({ animated: false });
-    updateFabState(forceBottom ? maxY : lastScrollY.current, contentH, viewH);
-  }, [updateFabState]);
-
-  const cancelProgrammaticScroll = useCallback(() => {
-    programmaticScrollGeneration.current += 1;
-    programmaticScrollActive.current = false;
-    if (programmaticScrollTimer.current) {
-      clearTimeout(programmaticScrollTimer.current);
-      programmaticScrollTimer.current = null;
-    }
-  }, []);
-
-
   useEffect(() => {
     let cancelled = false;
     AccessibilityInfo.isReduceMotionEnabled()
@@ -836,229 +793,13 @@ export default function SessionScreen() {
     return () => { cancelled = true; };
   }, []);
 
-  useEffect(() => {
-    if (session?.runState !== "streaming" || reduceMotion) return;
-    const anim = Animated.loop(
-      Animated.sequence([
-        Animated.timing(pulseOpacity, { toValue: 0.35, duration: 900, useNativeDriver: true }),
-        Animated.timing(pulseOpacity, { toValue: 1, duration: 900, useNativeDriver: true }),
-      ]),
-    );
-    anim.start();
-    return () => { anim.stop(); pulseOpacity.setValue(1); };
-  }, [session?.runState, reduceMotion, pulseOpacity]);
-
-  // 程序化滚动使用 generation + 兜底定时器；用户开始拖动时立即取消 guard。
-  const scrollToBottom = useCallback((animated = true) => {
-    const generation = programmaticScrollGeneration.current + 1;
-    programmaticScrollGeneration.current = generation;
-    programmaticScrollActive.current = true;
-    if (programmaticScrollTimer.current) clearTimeout(programmaticScrollTimer.current);
-    stickToBottom.current = true;
-    if (showFabRef.current) {
-      showFabRef.current = false;
-      setShowFab(false);
-    }
-    listRef.current?.scrollToEnd({ animated });
-    programmaticScrollTimer.current = setTimeout(() => {
-      if (generation !== programmaticScrollGeneration.current) return;
-      // 校准后解除 guard，并仅按最终内容与视口状态更新 FAB。
-      finishProgrammaticScroll(generation, true);
-    }, animated ? 400 : 50);
-  }, [finishProgrammaticScroll]);
-
-  useEffect(() => cancelProgrammaticScroll, [cancelProgrammaticScroll]);
-
-  useEffect(() => {
-    // 新消息时滚动到底部（仅在用户位于底部附近时跟随）
-    if (timeline.length > 0 && stickToBottom.current) {
-      scrollToBottom(true);
-    }
-  }, [timeline.length, scrollToBottom]);
-  const handleSend = async () => {
-    const text = draft.text.trim();
-    if (!text || !id || !isConnected) return;
-    const submission = draft.captureSubmission();
-    setIsTurnWorking(true);
-    setSending(true);
-    try {
-      await sendPrompt(id, text);
-      draft.completeSubmission(submission);
-    } catch {
-      setIsTurnWorking(false);
-    } finally {
-      setSending(false);
-    }
-  };
-
-  const handleLoadMore = async () => {
-    if (loadingMore || !hasMore || !id || !selectedTargetKey) return;
-    if (Date.now() < loadCooldownUntil.current) return; // 冷却中跳过
-    loadCooldownUntil.current = Date.now() + cfg.loadCooldownMs;
-    setLoadingMore(true);
-    setFailedPageKey(undefined);
-    try {
-      const targetKeyForRequest = selectedTargetKey;
-      const r = await loadMoreHistory(id, targetKeyForRequest, cfg.historyPageSize);
-      if (!r || targetKeyForRequest !== selectedTargetKeyRef.current) return;
-      // 仅当确实返回了新 items 才 arm 锚点恢复
-      // （loading 指示器高度变化也会触发 onContentSizeChange，必须排除）
-      if (r.items && r.items.length > 0) {
-        pendingOffsetRestore.current = true;
-      }
-    } catch {
-      if (selectedTargetKeyRef.current === selectedTargetKey) setFailedPageKey(historyRequestKey);
-    } finally {
-      setLoadingMore(false);
-    }
-  };
-
-
-  const renderItem = ({ item, index }: { item: ListRow; index: number }) => {
-    if (item.type === "load_more") {
-      return hasMore ? (
-        <View style={styles.loadMoreWrap}>
-          {loadingMore ? (
-            <ActivityIndicator size="small" color={theme.accent} />
-          ) : (
-            <TouchableOpacity onPress={() => void handleLoadMore()} style={styles.loadMoreBtn}>
-              <Text style={[styles.loadMoreText, { color: theme.accent }]}>{failedPageKey === historyRequestKey ? t.retrySessionDetail : t.loadEarlierMessages}</Text>
-            </TouchableOpacity>
-          )}
-        </View>
-      ) : null;
-    }
-    if (item.type === "tool_group") {
-      return (
-        <View style={styles.bubbleToolGroup}>
-          <ToolCallGroup items={item.items} status={item.status} invocationCount={item.invocationCount} />
-        </View>
-      );
-    }
-    const timelineItem = item.item;
-    // 系统通告（peer / teammate / background / loop / system）：靠左卡片，宽度与工具卡一致（90%），使用标准间距
-    if (timelineItem.kind === "notice" || (timelineItem.kind === "user" && isSystemContinuationPrompt(timelineItem.text))) {
-      const noticeItem = timelineItem.kind === "notice" ? timelineItem : { ...timelineItem, kind: "notice" as const, noticeKind: "system" };
-      return (
-        <View style={styles.bubbleToolGroup}>
-          <NoticeRow item={noticeItem} theme={theme} t={t} />
-        </View>
-      );
-    }
-    const isUser = timelineItem.kind === "user";
-    const isTool = timelineItem.kind === "tool";
-    const isThinking = timelineItem.kind === "thinking";
-    const isAssistant = timelineItem.kind === "assistant";
-    // 所有消息类型都做图片分段（tool 输出路径和历史图片引用）
-    const imagePaths = timelineItem.images ?? [];
-    const displayText = imagePaths.length > 0
-      ? timelineItem.text.replace(/\n?\[🖼 \d+ 张图片\]$/, "")
-      : timelineItem.text;
-    const segments = splitImageSegments(displayText);
-    const hasImages = imagePaths.length > 0 || segments.some((s) => s.type === "image");
-
-    if (timelineItem.error) {
-      return (
-        <View style={styles.bubbleToolGroup}>
-          <SessionErrorBlock error={timelineItem.error} fallbackText={timelineItem.text} />
-        </View>
-      );
-    }
-
-    // tool 消息：单条工具卡片直接占用与工具组相同的行宽，不再套一层带内边距的气泡
-    if (isTool) {
-      const toolImages = collectImagePaths(timelineItem);
-      return (
-        <View style={styles.bubbleToolGroup}>
-          <CollapsibleTool
-            toolName={timelineItem.toolName ?? "tool"}
-            text={timelineItem.text}
-            isError={timelineItem.isError}
-          />
-          {toolImages.length > 0 && (
-            <View style={styles.toolImages}>
-              {toolImages.map((path: string, i: number) => (
-                <InlineImage key={`item-img-${i}`} path={path} />
-              ))}
-            </View>
-          )}
-        </View>
-      );
-    }
-
-    const isLastAssistant = isAssistant && sending && typeof index === "number" && index === renderedRows.length - 1;
-
-    // 非 tool：普通气泡（长按呼出文本自由选择抽屉，右下角提供一键复制）
-    return (
-      <TouchableOpacity
-        activeOpacity={0.88}
-        style={[
-          styles.bubble,
-          isUser ? styles.bubbleUser : styles.bubbleAgent,
-        ]}
-        onLongPress={() => {
-          void hapticImpactMedium();
-          setSelectionText(displayText);
-        }}
-        delayLongPress={300}
-      >
-        {isThinking && <Text style={styles.thinkingLabel}>思考</Text>}
-        {hasImages ? (
-          <View style={{ width: "100%", minWidth: 0 }}>
-            {imagePaths.map((path: string, i: number) => (
-              <InlineImage key={`item-img-${i}`} path={path} />
-            ))}
-            {segments.map((seg, i) =>
-              seg.type === "image" ? (
-                <InlineImage key={`img-${i}`} path={seg.path} />
-              ) : isAssistant ? (
-                <ChatMarkdown key={`txt-${i}`} content={seg.text} streaming={isLastAssistant} />
-              ) : (
-                <Text
-                  key={`txt-${i}`}
-                  style={[isUser ? styles.textUser : styles.textAgent]}
-                  selectable
-                >
-                  {seg.text}
-                </Text>
-              ),
-            )}
-          </View>
-        ) : isAssistant ? (
-          <ChatMarkdown content={displayText} streaming={isLastAssistant} />
-        ) : (
-          <Text style={[isUser ? styles.textUser : styles.textAgent]} selectable>
-            {displayText}
-          </Text>
-        )}
-
-        {/* Agent 消息右下角复制按钮（快捷复制全文） */}
-        {isAssistant && !isThinking && (
-          <View style={styles.bubbleActionRow}>
-            <TouchableOpacity
-              style={styles.copyBtn}
-              onPress={(e) => {
-                e.stopPropagation?.();
-                void handleCopyMessage(timelineItem.id, displayText);
-              }}
-              hitSlop={{ top: 8, bottom: 8, left: 12, right: 8 }}
-              accessibilityRole="button"
-              accessibilityLabel={t.labelFastCopy}
-            >
-              <LineIcon
-                name={copiedId === timelineItem.id ? "check" : "copy"}
-                size={14}
-                color={copiedId === timelineItem.id ? theme.success : theme.dim ?? theme.muted}
-              />
-              {copiedId === timelineItem.id && (
-                <Text style={[styles.copySuccessText, { color: theme.success }]}>{t.tabSessions === "会话" ? "已复制" : "Copied"}</Text>
-              )}
-            </TouchableOpacity>
-          </View>
-        )}
-      </TouchableOpacity>
-    );
-  };
+  const streamingTailId = isStreaming && liveTail?.kind === "assistant" ? liveTail.id : undefined;
+  const renderItem = useCallback(({ item }: { item: TimelineRow }) => (
+    <ReaderTimelineRow row={item} highlight={Boolean(highlighted && timelineRowContains(item, highlighted))}
+      streaming={item.type === "item" && item.item.id === streamingTailId} expansion={expansion} onSelect={setSelectionText}
+      collapseThinking={reader.preferences.prefs.collapseThinking} bookmarks={reader.bookmarks}
+      bookmarkEnabled={reader.bookmarkEnabled} onBookmark={reader.toggleBookmark} loadBody={reader.toolLoader} />
+  ), [highlighted, streamingTailId, expansion, reader.preferences.prefs.collapseThinking, reader.bookmarks, reader.bookmarkEnabled, reader.toggleBookmark, reader.toolLoader]);
 
   return (
     <View style={[styles.container, { backgroundColor: theme.headerBg }]}>
@@ -1165,63 +906,20 @@ export default function SessionScreen() {
         </ScrollView>
       )}
 
-      {/* 搜索条 */}
-      {searchOpen && (
-        <View style={[styles.searchBar, { backgroundColor: theme.headerBg, borderBottomColor: theme.border }]}>
-          <TextInput
-            style={[styles.searchInput, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]}
-            value={searchQuery}
-            onChangeText={setSearchQuery}
-            placeholder="搜索会话内容..."
-            placeholderTextColor={theme.dim}
-            autoCapitalize="none"
-            autoFocus
-            onSubmitEditing={() => void handleSearch()}
-          />
-          <TouchableOpacity onPress={() => void handleSearch()} style={styles.searchGo}>
-            {searching ? <ActivityIndicator size="small" color={theme.accent} /> : <Text style={[styles.searchGoText, { color: theme.accent }]}>搜索</Text>}
-          </TouchableOpacity>
-        </View>
-      )}
-
-      {/* 搜索结果浮层 */}
-      {searchOpen && searchResults.length > 0 && (
-        <View style={[styles.searchResults, { backgroundColor: theme.cardBg, borderColor: theme.border }]}>
-          <Text style={[styles.searchResultsTitle, { color: theme.muted }]}>
-            找到 {searchResults.length} 条（共 {searchTotal} 消息）
-          </Text>
-          <FlatList
-            data={searchResults}
-            keyExtractor={(m, i) => `${m.index}-${i}`}
-            keyboardShouldPersistTaps="handled"
-            renderItem={({ item, index }) => (
-              <TouchableOpacity
-                style={[styles.searchResultItem, { borderBottomColor: theme.border }]}
-                onPress={() => void jumpToResult(item.index)}
-              >
-                <Text style={[styles.searchResultIndex, { color: theme.accent }]}>#{index + 1}</Text>
-                <Text style={[styles.searchResultText, { color: theme.text }]} numberOfLines={2}>
-                  {item.text}
-                </Text>
-              </TouchableOpacity>
-            )}
-            style={{ maxHeight: 260 }}
-          />
-        </View>
-      )}
-
-      {searchOpen && searchQuery.trim() && searchResults.length === 0 && !searching && (
-        <View style={[styles.searchResults, { backgroundColor: theme.cardBg, borderColor: theme.border }]}>
-          <Text style={[styles.searchResultsTitle, { color: theme.muted }]}>未找到匹配结果</Text>
-        </View>
-      )}
+      <SessionReaderControls reader={reader} items={timeline} enabled={readerEnabled} legacy={!supportsSessionWindows || (detailHydrated && !fileGeneration)}
+        requestUnavailable={requestUnavailable} dismissRequest={() => setDismissedRequestKey(exactRequestKey)} />
 
       <FlatList
+        key={listKey}
         ref={listRef}
         data={renderedRows}
-        keyExtractor={(item) => item.type === "load_more" ? item.id : item.type === "tool_group" ? `tool-group:${item.id}` : item.item.id}
+        keyExtractor={timelineRowKey}
         renderItem={renderItem}
-        ListEmptyComponent={shouldShowDetailLoading ? (
+        ListHeaderComponent={<ReaderPageButton direction="before" visible={reader.hasEarlier} loading={reader.windowPending === "before"}
+          enabled={readerEnabled && !reader.windowPending} onPress={() => void reader.edge("before")} />}
+        ListFooterComponent={<ReaderPageButton direction="after" visible={reader.hasLater} loading={reader.windowPending === "after"}
+          enabled={readerEnabled && !reader.windowPending} onPress={() => void reader.edge("after")} />}
+        ListEmptyComponent={shouldShowDetailLoading && !cached ? (
           <View style={styles.skeletonWrap} accessibilityLabel={t.loadingSessionDetail}>
             {[0, 1, 2, 3, 4].map((index) => (
               <View key={index} style={[styles.skeletonRow, { backgroundColor: theme.cardBg, borderColor: theme.border }]} />
@@ -1236,74 +934,16 @@ export default function SessionScreen() {
           </View>
         ) : (
           <View style={styles.emptyWrap}>
-            <Text style={[styles.emptyTitle, { color: theme.muted }]}>{t.noSessionMessages}</Text>
-            <Text style={[styles.emptySub, { color: theme.dim }]}>{t.noSessionMessagesDesc}</Text>
+            <Text style={[styles.emptyTitle, { color: theme.muted }]}>{reader.filter === "dialogue" ? words.noDialogue : reader.filter === "important" ? words.noImportant : t.noSessionMessages}</Text>
+            {reader.filter === "all" && <Text style={[styles.emptySub, { color: theme.dim }]}>{t.noSessionMessagesDesc}</Text>}
           </View>
         )}
         style={[styles.list, { backgroundColor: theme.bg }]}
         contentContainerStyle={styles.listContent}
-        onLayout={(e) => {
-          const h = e.nativeEvent.layout.height;
-          const previousHeight = viewportHeight.current;
-          const wasAtBottom = stickToBottom.current;
-          viewportHeight.current = h;
-          if (programmaticScrollActive.current) return;
-          if (shouldFollowBottomAfterViewportResize(previousHeight, h, wasAtBottom)) {
-            scrollToBottom(false);
-            return;
-          }
-          updateFabState(lastScrollY.current, lastContentHeight.current, h);
-        }}
-        onContentSizeChange={(w, h) => {
-          lastContentHeight.current = h;
-          if (programmaticScrollActive.current) return;
-          // prepend 完成后：锚点 = 原 offset + 新增高度（停在新段落底部）
-          if (pendingOffsetRestore.current) {
-            const prev = contentHeightBefore.current;
-            const delta = prev > 0 ? h - prev : 0;
-            // 增量过小（loading 指示器高度变化/测量噪声）不消费，等待真正 prepend 的高度
-            if (delta >= 24) {
-              pendingOffsetRestore.current = false;
-              listRef.current?.scrollToOffset({
-                offset: Math.max(0, lastScrollY.current + delta),
-                animated: false,
-              });
-              return;
-            }
-          }
-
-          // 核心修复：若此前正处于吸底状态，随内容被撑高（新文字/工具卡片展开）必须自动吸附到底部，严禁将其误判为离开底部！
-          if (stickToBottom.current) {
-            scrollToBottom(false);
-          } else {
-            // 只有当用户主动向上滑动后，才作为背景高度变化更新向下箭头 FAB
-            updateFabState(lastScrollY.current, h, viewportHeight.current);
-          }
-        }}
-        onScrollBeginDrag={cancelProgrammaticScroll}
-        onScroll={(e) => {
-          const y = e.nativeEvent.contentOffset.y;
-          const contentH = e.nativeEvent.contentSize.height;
-          const viewH = e.nativeEvent.layoutMeasurement.height;
-          const previousHeight = viewportHeight.current;
-          const wasAtBottom = stickToBottom.current;
-          lastScrollY.current = y;
-          contentHeightBefore.current = contentH;
-          viewportHeight.current = viewH;
-          if (!programmaticScrollActive.current) {
-            if (shouldFollowBottomAfterViewportResize(previousHeight, viewH, wasAtBottom)) {
-              scrollToBottom(false);
-              return;
-            }
-            updateFabState(y, contentH, viewH);
-          }
-
-          // 顶部懒加载：接近顶部且有更多时拉取更早历史（带冷却防连环）
-          if (!programmaticScrollActive.current && failedPageKey !== historyRequestKey && y < cfg.loadMoreThreshold && hasMore && !loadingMore && Date.now() >= loadCooldownUntil.current) {
-            void handleLoadMore();
-          }
-        }}
-        scrollEventThrottle={100}
+        initialNumToRender={12}
+        keyboardShouldPersistTaps="handled"
+        scrollEventThrottle={32}
+        {...viewportProps}
       />
 
       {/* 底部悬浮 Floating Bar：左侧是纯单色状态药丸，右侧是向下一键到底 FAB，水平基线完全一致 */}
@@ -1387,22 +1027,19 @@ export default function SessionScreen() {
             )}
           </View>
 
-          {showFab ? (
+          {reader.mode === "reading" ? (
             <TouchableOpacity
-              style={[styles.fab, { backgroundColor: theme.accent }]}
+              style={[styles.fab, { backgroundColor: theme.accent, opacity: readerEnabled ? 1 : 0.65 }]}
               accessibilityRole="button"
-              accessibilityLabel={t.labelScrollToBottom}
-              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-              onPress={() => {
-                animateLayout();
-                scrollToBottom(true);
-              }}
+              accessibilityLabel={reader.newCount > 0 ? `${words.latest} · ${words.newMessages(reader.newCount)}` : words.latest}
+              accessibilityState={{ disabled: !readerEnabled }}
+              disabled={!readerEnabled}
+              onPress={() => void reader.goLatest()}
             >
+              {reader.newCount > 0 && <Text accessibilityLiveRegion="polite" style={styles.fabText}>{words.newMessages(reader.newCount)}</Text>}
               <LineIcon name="arrowDown" size={18} color="#fff" strokeWidth={2.4} />
             </TouchableOpacity>
-          ) : (
-            <View style={{ width: 42, height: 42 }} />
-          )}
+          ) : <View style={{ width: 44, height: 44 }} />}
         </View>
       )}
 
@@ -2077,78 +1714,6 @@ export default function SessionScreen() {
   );
 }
 
-const NOTICE_ICON: Record<string, { glyph: string; tone: "accent" | "muted" | "warning" }> = {
-  peer: { glyph: "←", tone: "accent" },
-  teammate: { glyph: "●", tone: "muted" },
-  background: { glyph: "▶", tone: "muted" },
-  loop: { glyph: "⟳", tone: "muted" },
-  system: { glyph: "◆", tone: "muted" },
-};
-
-/** 需要用户响应、不得截断的通告类型 */
-const NOTICE_EXPANDED_KINDS = new Set(["peer", "system"]);
-
-/**
- * 系统通告卡：沿用工具输出的白底边框结构，靠左展示并保留来源标记。
- */
-function NoticeRow({
-  item,
-  theme,
-  t,
-}: {
-  item: TimelineItem;
-  theme: ReturnType<typeof useTheme>["theme"];
-  t: ReturnType<typeof useI18n>["t"];
-}) {
-  const noticeKind = item.noticeKind ?? "system";
-  const icon = NOTICE_ICON[noticeKind] ?? NOTICE_ICON.system!;
-  const forcedExpanded = NOTICE_EXPANDED_KINDS.has(noticeKind);
-  const [expanded, setExpanded] = useState(forcedExpanded);
-  const toneColor = icon.tone === "accent" ? theme.accent : icon.tone === "warning" ? theme.warning : theme.muted;
-  const collapsible = !forcedExpanded && item.text.length > 80;
-  return (
-    <View
-      style={{
-        width: "100%",
-        borderWidth: 1,
-        borderColor: theme.border,
-        backgroundColor: theme.cardBg,
-        borderRadius: 8,
-        padding: 10,
-      }}
-    >
-      <TouchableOpacity
-        activeOpacity={collapsible ? 0.6 : 1}
-        disabled={!collapsible}
-        onPress={() => setExpanded((value) => !value)}
-        accessibilityRole={collapsible ? "button" : "none"}
-        accessibilityLabel={`${t.noticeLabel}${item.noticeSource ? ` · ${item.noticeSource}` : ""}${collapsible ? `，${expanded ? t.collapse : t.expand}` : ""}`}
-        style={{ flexDirection: "row", alignItems: "center", gap: 8 }}
-      >
-        <Text style={{ fontSize: 13, fontWeight: "700", color: toneColor }}>
-          {icon.glyph} {t.noticeLabel}
-        </Text>
-        {item.noticeSource ? (
-          <Text style={{ flex: 1, fontSize: 13, fontWeight: "700", color: theme.toolTitle }} numberOfLines={1}>
-            · {item.noticeSource}
-          </Text>
-        ) : (
-          <View style={{ flex: 1 }} />
-        )}
-        {collapsible && (
-          <Text style={{ fontSize: 11, color: theme.muted }}>{expanded ? "▾" : "▸"}</Text>
-        )}
-      </TouchableOpacity>
-      <Text
-        style={{ color: theme.text, fontSize: 12, lineHeight: 18, marginTop: 6 }}
-        numberOfLines={expanded ? undefined : 2}
-      >
-        {item.text}
-      </Text>
-    </View>
-  );
-}
-
 function makeStyles(theme: ReturnType<typeof useTheme>["theme"]) {
   return StyleSheet.create({
     executionChips: { flexGrow: 0, maxHeight: 42, borderBottomWidth: StyleSheet.hairlineWidth },
@@ -2207,107 +1772,8 @@ function makeStyles(theme: ReturnType<typeof useTheme>["theme"]) {
     emptyTitle: { fontSize: MIUIX_TYPE.body2, fontWeight: "600" },
     emptySub: { fontSize: MIUIX_TYPE.footnote1 },
     backBtn: { paddingVertical: 4, paddingRight: 8, minWidth: 72, alignItems: "flex-start" },
-    searchToggle: { paddingVertical: 4, paddingLeft: 8 },
-    searchBar: {
-      flexDirection: "row",
-      alignItems: "center",
-      paddingHorizontal: MIUIX_SPACE.md,
-      paddingVertical: MIUIX_SPACE.sm,
-      borderBottomWidth: 1,
-      gap: MIUIX_SPACE.sm,
-    },
-    searchInput: {
-      flex: 1,
-      borderRadius: MIUIX_RADIUS.sm,
-      paddingHorizontal: MIUIX_SPACE.md,
-      paddingVertical: 6,
-      borderWidth: 1,
-      fontSize: MIUIX_TYPE.body2,
-    },
-    searchGo: { paddingHorizontal: 10, paddingVertical: 6 },
-    searchGoText: { fontSize: MIUIX_TYPE.body2, fontWeight: "600" },
-    searchResults: {
-      borderBottomWidth: 1,
-      padding: 12,
-      maxHeight: 280,
-    },
-    searchResultsTitle: { fontSize: MIUIX_TYPE.footnote1, marginBottom: 8 },
-    searchResultItem: {
-      flexDirection: "row",
-      paddingVertical: 8,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      gap: 8,
-    },
-    searchResultIndex: { fontSize: MIUIX_TYPE.footnote1, fontWeight: "700", width: 30 },
-    searchResultText: { fontSize: MIUIX_TYPE.footnote1, flex: 1, lineHeight: 18 },
     list: { flex: 1 },
     listContent: { padding: 16, paddingBottom: 120 },
-    bubble: {
-      borderRadius: MIUIX_RADIUS.md,
-      padding: MIUIX_SPACE.md,
-      marginBottom: 10,
-      maxWidth: "90%",
-      minWidth: 0,
-      overflow: "hidden",
-    },
-    bubbleUser: { backgroundColor: theme.userBubble, alignSelf: "flex-end", maxWidth: "85%", minWidth: 0, flexShrink: 1, overflow: "hidden" },
-    bubbleAgent: {
-      backgroundColor: theme.agentBubble,
-      alignSelf: "flex-start",
-      width: "90%",
-      maxWidth: "90%",
-      minWidth: 0,
-      borderWidth: 1,
-      borderColor: theme.border,
-      borderRadius: MIUIX_RADIUS.lg,
-      flexShrink: 1,
-      overflow: "hidden",
-    },
-    bubbleToolGroup: {
-      alignSelf: "flex-start",
-      width: "90%",
-      maxWidth: "90%",
-      marginBottom: MIUIX_SPACE.md,
-    },
-    bubbleActionRow: {
-      flexDirection: "row",
-      justifyContent: "flex-end",
-      alignItems: "center",
-      marginTop: 4,
-      paddingTop: 2,
-    },
-    copyBtn: {
-      flexDirection: "row",
-      alignItems: "center",
-      paddingHorizontal: 4,
-      paddingVertical: 2,
-      borderRadius: MIUIX_RADIUS.sm,
-      gap: 4,
-    },
-    copySuccessText: {
-      fontSize: 11,
-      fontWeight: "600",
-    },
-    toolImages: { marginTop: 8 },
-    loadMoreWrap: { alignItems: "center", paddingVertical: 10 },
-    loadMoreBtn: {
-      paddingHorizontal: 16,
-      paddingVertical: 8,
-      borderRadius: 16,
-      borderWidth: 1,
-      borderColor: theme.border,
-    },
-    loadMoreText: { fontSize: MIUIX_TYPE.footnote1, fontWeight: "600" },
-    textTool: {
-      fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
-      fontSize: MIUIX_TYPE.footnote1,
-      lineHeight: 18,
-      color: theme.toolOutput,
-    },
-    textUser: { color: theme.userText, fontSize: MIUIX_TYPE.body1, lineHeight: 24 },
-    textAgent: { color: theme.text, fontSize: MIUIX_TYPE.body1, lineHeight: 24 },
-    thinkingLabel: { color: theme.warning, fontSize: MIUIX_TYPE.footnote2, marginBottom: 4, fontWeight: "600" },
-    toolLabel: { color: theme.accent, fontSize: MIUIX_TYPE.footnote2, marginBottom: 4, fontWeight: "600" },
     toolError: { color: theme.error, fontSize: MIUIX_TYPE.footnote1, marginTop: 4 },
     composer: {
       flexDirection: "row",
@@ -2346,9 +1812,12 @@ function makeStyles(theme: ReturnType<typeof useTheme>["theme"]) {
     },
     abortText: { color: "#fff", fontSize: MIUIX_TYPE.footnote1, fontWeight: "600" },
     fab: {
-      width: 42,
-      height: 42,
-      borderRadius: 21,
+      minWidth: 44,
+      minHeight: 44,
+      paddingHorizontal: 12,
+      borderRadius: 22,
+      flexDirection: "row",
+      gap: 6,
       alignItems: "center",
       justifyContent: "center",
       shadowColor: "#000",
@@ -2357,7 +1826,7 @@ function makeStyles(theme: ReturnType<typeof useTheme>["theme"]) {
       shadowOffset: { width: 0, height: 4 },
       elevation: 6,
     },
-    fabText: { color: "#fff", fontSize: 22, fontWeight: "700", lineHeight: 26 },
+    fabText: { color: "#fff", fontSize: MIUIX_TYPE.footnote1, fontWeight: "700" },
     modelHeaderBtn: {
       flexDirection: "row",
       alignItems: "center",

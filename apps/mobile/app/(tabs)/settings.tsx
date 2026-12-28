@@ -8,7 +8,7 @@
  * Pi / pi-maestro-flow / Maestro CLI 版本协议未提供，显示「待 Host 接入」，不编造。
  */
 import React, { useMemo, useState, useEffect, useCallback } from "react";
-import { Platform } from "react-native";import { View, Text, StyleSheet, ScrollView, TouchableOpacity, TextInput, Animated, ActivityIndicator } from "react-native";
+import { AppState as NativeAppState, Linking, Platform, View, Text, StyleSheet, ScrollView, TouchableOpacity, TextInput, Animated, ActivityIndicator } from "react-native";
 
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
@@ -26,7 +26,10 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { fetchWithTimeout } from "../../src/fetch-with-timeout";
 import { parseHostEndpoint } from "../../src/host-endpoint";
 import { HOST_CONN_KEY, persistPairedHost } from "../../src/paired-hosts";
-import { getNotificationSettings, setNotificationSettings } from "../../src/notifications";
+import { getSystemNotificationPermissionStatus, requestSystemNotificationPermissions, setNotificationSettings, useNotificationSettings } from "../../src/notifications";
+import { useSessionPreferences } from "../../src/session-preferences";
+import { getInboxTargets } from "../../src/dashboard-logic";
+import { inboxStrings } from "../../src/inbox-strings";
 
 export default function SettingsScreen() {
   const router = useRouter();
@@ -43,23 +46,26 @@ export default function SettingsScreen() {
   const styles = useMemo(() => makeStyles(theme), [theme]);
   const [config, setConfig] = useState<AppConfig>(getConfig());
   const [configDraft, setConfigDraft] = useState<Partial<AppConfig>>({});
-  // 本地真实通知与提醒偏好
-  const [notifAsk, setNotifAsk] = useState(() => getNotificationSettings().askEnabled);
-  const [notifSettled, setNotifSettled] = useState(() => getNotificationSettings().settledEnabled);
+  // 通知偏好与入口使用同一订阅；异步启动恢复不会覆盖用户已改动的开关。
+  const inbox = inboxStrings[lang];
+  const notificationPrefs = useNotificationSettings();
+  const [systemAllowed, setSystemAllowed] = useState<boolean | null>(null);
   const [notificationProviders, setNotificationProviders] = useState<unknown[]>([]);
   const [notificationTest, setNotificationTest] = useState<string | null>(null);
   useEffect(() => {
-    if (!isConnected) return;
-    void getNotificationConfig().then(setNotificationProviders).catch(() => setNotificationProviders([]));
-  }, [getNotificationConfig, isConnected]);
-  const handleToggleNotifAsk = (val: boolean) => {
-    setNotifAsk(val);
-    void setNotificationSettings({ askEnabled: val });
-  };
-  const handleToggleNotifSettled = (val: boolean) => {
-    setNotifSettled(val);
-    void setNotificationSettings({ settledEnabled: val });
-  };
+    let active = true;
+    const refresh = () => { void getSystemNotificationPermissionStatus().then((value) => { if (active) setSystemAllowed(value); }); };
+    refresh();
+    const listener = NativeAppState.addEventListener("change", (status) => { if (status === "active") refresh(); });
+    return () => { active = false; listener.remove(); };
+  }, []);
+  useEffect(() => {
+    let active = true;
+    setNotificationProviders([]);
+    setNotificationTest(null);
+    if (isConnected) void getNotificationConfig().then((result) => { if (active) setNotificationProviders(result); }).catch(() => {});
+    return () => { active = false; };
+  }, [connectedHostUrl, connectedToken, getNotificationConfig, isConnected]);
 
   const saveBackgroundMode = (mode: AppConfig["backgroundConnectionMode"]) => {
     const next = { ...config, backgroundConnectionMode: mode };
@@ -478,12 +484,39 @@ export default function SettingsScreen() {
         {/* 卡片 4b：通知（从性能参数拆出） */}
         <View style={[styles.prefGroup, { backgroundColor: theme.cardBg, borderColor: theme.border }]}>
           <Text style={styles.cardHeaderTitle}>{t.secNotifications}</Text>
+          {([
+            ["askEnabled", inbox.decisionAlerts, inbox.decisionAlertsSummary],
+            ["failureEnabled", inbox.failureAlerts, inbox.failureAlertsSummary],
+            ["waitEnabled", inbox.waitingAlerts, inbox.waitingAlertsSummary],
+            ["settledEnabled", inbox.completionAlerts, inbox.completionAlertsSummary],
+            ["quietDesktop", inbox.quietDesktop, inbox.quietDesktopSummary],
+          ] as const).map(([key, label, summary]) => (
+            <React.Fragment key={key}>
+              <View style={styles.prefRow}>
+                <View style={styles.prefMain}>
+                  <Text style={styles.prefLabel}>{label}</Text>
+                  <Text style={styles.prefSummary}>{summary}</Text>
+                </View>
+                <MiuixSwitch value={notificationPrefs[key]} disabled={!notificationPrefs.ready}
+                  onValueChange={(value) => { void setNotificationSettings({ [key]: value }); }} accessibilityLabel={label} />
+              </View>
+              <View style={[styles.prefDivider, { backgroundColor: theme.dividerLine ?? theme.border }]} />
+            </React.Fragment>
+          ))}
           <View style={styles.prefRow}>
             <View style={styles.prefMain}>
-              <Text style={styles.prefLabel}>{t.notificationAskTitle}</Text>
-              <Text style={styles.prefSummary}>{t.notificationAskSummary}</Text>
+              <Text style={styles.prefLabel}>{inbox.systemAlerts}</Text>
+              {systemAllowed !== null && <Text style={styles.prefSummary}>{systemAllowed ? inbox.systemAllowed : inbox.systemNotAllowed}</Text>}
             </View>
-            <MiuixSwitch value={notifAsk} onValueChange={handleToggleNotifAsk} accessibilityLabel={t.notificationAskTitle} />
+            <View style={{ alignItems: "flex-end" }}>
+              {systemAllowed === false && <TouchableOpacity style={styles.noticeButton} accessibilityRole="button"
+                onPress={() => { void requestSystemNotificationPermissions({ high: inbox.highPriorityChannel, normal: inbox.routineChannel }).then(setSystemAllowed); }}>
+                <Text style={{ color: theme.accent }}>{inbox.managePermissions}</Text>
+              </TouchableOpacity>}
+              <TouchableOpacity style={styles.noticeButton} accessibilityRole="button" onPress={() => { void Linking.openSettings().catch(() => {}); }}>
+                <Text style={{ color: theme.accent }}>{inbox.openSystemSettings}</Text>
+              </TouchableOpacity>
+            </View>
           </View>
           <View style={[styles.prefDivider, { backgroundColor: theme.dividerLine ?? theme.border }]} />
           <View style={styles.prefRow}>
@@ -492,14 +525,6 @@ export default function SettingsScreen() {
               <Text style={styles.prefSummary}>{Platform.OS === "android" ? t.androidBackgroundConnectionSummary : t.iosBackgroundConnectionSummary}</Text>
             </View>
             <MiuixSwitch value={config.backgroundConnectionMode === "best_effort"} onValueChange={(value) => saveBackgroundMode(value ? "best_effort" : "power_saving")} accessibilityLabel={t.backgroundConnectionAccessibility} />
-          </View>
-          <View style={[styles.prefDivider, { backgroundColor: theme.dividerLine ?? theme.border }]} />
-          <View style={styles.prefRow}>
-            <View style={styles.prefMain}>
-              <Text style={styles.prefLabel}>{t.notificationSettledTitle}</Text>
-              <Text style={styles.prefSummary}>{t.notificationSettledSummary}</Text>
-            </View>
-            <MiuixSwitch value={notifSettled} onValueChange={handleToggleNotifSettled} accessibilityLabel={t.notificationSettledTitle} />
           </View>
           <View style={[styles.prefDivider, { backgroundColor: theme.dividerLine ?? theme.border }]} />
           <View style={styles.prefRow}>
@@ -516,6 +541,8 @@ export default function SettingsScreen() {
             </TouchableOpacity>
           </View>
         </View>
+
+        <InboxMuteSettings />
 
         {/* 卡片 4c：Herdr 会话启动（Host 不支持时不渲染） */}
         {supportsHerdrSettings ? <HerdrLaunchCard /> : null}
@@ -672,6 +699,56 @@ export default function SettingsScreen() {
   );
 }
 
+function InboxMuteSettings() {
+  const { state, isConnected, hostUrl, token } = useHost();
+  const { theme } = useTheme();
+  const { lang } = useI18n();
+  const copy = inboxStrings[lang];
+  const prefs = useSessionPreferences();
+  const styles = useMemo(() => makeStyles(theme), [theme]);
+  const [visibleCount, setVisibleCount] = useState(8);
+  useEffect(() => { setVisibleCount(8); }, [hostUrl, token]);
+  const targets = useMemo(() => isConnected && state.hostSessionListFresh ? [...getInboxTargets(state).entries()] : [], [isConnected, state]);
+  // 项目按规范化完整 cwd 去重，短名称仅用于展示；会话使用完整目标四元组。
+  const projects = [...new Set(targets.map(([, { target }]) => target.normalizedCwd))].sort();
+  return (
+    <View style={[styles.prefGroup, { backgroundColor: theme.cardBg, borderColor: theme.border }]}>
+      <Text accessibilityRole="header" style={styles.cardHeaderTitle}>{copy.muteSettings}</Text>
+      <Text style={styles.prefSummary}>{copy.muteSettingsSummary}</Text>
+      {targets.length === 0 ? <Text style={styles.prefSummary}>{copy.noMuteTargets}</Text> : (
+        <>
+          <Text accessibilityRole="header" style={styles.smallTitle}>{copy.projectMutes}</Text>
+          {projects.slice(0, visibleCount).map((cwd) => (
+            <View key={cwd} style={styles.prefRow}>
+              <Text style={[styles.prefLabel, styles.prefMain]} numberOfLines={2}>{cwd}</Text>
+              <MiuixSwitch value={Boolean(prefs.getProject(cwd).muted)} disabled={!prefs.ready}
+                onValueChange={(muted) => prefs.updateProject(cwd, { muted })} accessibilityLabel={copy.muteProject(cwd)} />
+            </View>
+          ))}
+          <Text accessibilityRole="header" style={styles.smallTitle}>{copy.sessionMutes}</Text>
+          {targets.slice(0, visibleCount).map(([key, { target, title }]) => {
+            const name = prefs.getSession(target).alias ?? title ?? target.sessionId;
+            return (
+              <View key={key} style={styles.prefRow}>
+                <View style={styles.prefMain}>
+                  <Text style={styles.prefLabel} numberOfLines={1}>{name}</Text>
+                  <Text style={styles.prefSummary} numberOfLines={1}>{target.normalizedCwd} · {target.endpointId}</Text>
+                </View>
+                <MiuixSwitch value={Boolean(prefs.getSession(target).muted)} disabled={!prefs.ready}
+                  onValueChange={(muted) => prefs.updateSession(target, { muted })} accessibilityLabel={copy.muteSession(`${name} · ${target.endpointId}`)} />
+              </View>
+            );
+          })}
+          {Math.max(targets.length, projects.length) > visibleCount && <TouchableOpacity style={styles.noticeButton} accessibilityRole="button"
+            onPress={() => setVisibleCount((previous) => previous + 8)}>
+            <Text style={{ color: theme.accent }}>{copy.showMoreMutes}</Text>
+          </TouchableOpacity>}
+        </>
+      )}
+    </View>
+  );
+}
+
 function makeStyles(theme: ReturnType<typeof useTheme>["theme"]) {
   return StyleSheet.create({
     container: { flex: 1, backgroundColor: theme.bg },
@@ -734,6 +811,7 @@ function makeStyles(theme: ReturnType<typeof useTheme>["theme"]) {
     prefLabel: { fontSize: MIUIX_TYPE.body2, fontWeight: "600", color: theme.text },
     prefSummary: { fontSize: MIUIX_TYPE.footnote2, color: theme.onBackgroundVariant ?? theme.muted, marginTop: 2 },
     prefValue: { fontSize: MIUIX_TYPE.body2, fontWeight: "700", color: theme.text, fontVariant: ["tabular-nums"] },
+    noticeButton: { minHeight: 44, justifyContent: "center", alignItems: "flex-end" },
     saveBtn: {
       borderRadius: MIUIX_RADIUS.sm,
       paddingVertical: MIUIX_SPACE.sm,

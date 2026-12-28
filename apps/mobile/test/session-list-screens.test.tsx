@@ -3,27 +3,37 @@ import TestRenderer, { act, type ReactTestInstance, type ReactTestRenderer } fro
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostSessionListOptions } from "@maestro-mobile/mobile-sdk";
 import { sessionTargetKey, type HostSessionList, type HostSessionSummary, type WorkspaceWindowProjection } from "@maestro-mobile/shared";
+import type { HistoryHit, HistoryMatches, HistorySearch, SessionTargetIdentity } from "@maestro-mobile/shared";
 import type { AppState } from "../src/app-state";
 import { DICTIONARIES, I18nProvider } from "../src/i18n";
+import { SessionPreferencesProvider } from "../src/session-preferences";
+import { sessionListStrings } from "../src/session-list-strings";
+import { MAX_AUTO_EMPTY_SESSION_PAGES } from "../src/host-session-pagination";
+import { MAX_AUTO_EMPTY_MESSAGE_PAGES } from "../src/session-message-search";
 
-// Render the actual screens and hooks; only native primitives, the Host, and routing are adapters.
+// 挂载真实屏幕与 Hook，只替换原生组件、Host 与路由。
 vi.mock("react-native", () => ({
   ActivityIndicator: "ActivityIndicator", KeyboardAvoidingView: "KeyboardAvoidingView", Modal: "Modal",
   Text: "Text", TextInput: "TextInput", TouchableOpacity: "TouchableOpacity", View: "View",
-  FlatList: ({ data, keyExtractor, renderItem, ListEmptyComponent, ListFooterComponent, ...props }: {
+  FlatList: ({ data, keyExtractor, renderItem, ListHeaderComponent, ListEmptyComponent, ListFooterComponent, ...props }: {
     data: unknown[];
     keyExtractor: (row: unknown) => string;
     renderItem: (info: { item: unknown }) => ReactElement;
+    ListHeaderComponent?: ReactElement;
     ListEmptyComponent?: ReactElement;
     ListFooterComponent?: ReactElement;
   }) => React.createElement("FlatList", props,
+    ListHeaderComponent,
     data.length ? data.map((item) => <React.Fragment key={keyExtractor(item)}>{renderItem({ item })}</React.Fragment>) : ListEmptyComponent,
     ListFooterComponent),
   NativeModules: {}, Platform: { OS: "ios" },
   StyleSheet: { create: (styles: unknown) => styles, hairlineWidth: 1 },
 }));
 vi.mock("react-native-safe-area-context", () => ({ SafeAreaView: "SafeAreaView" }));
-vi.mock("@react-native-async-storage/async-storage", () => ({ default: { getItem: async () => "en" } }));
+vi.mock("@react-native-async-storage/async-storage", () => ({ default: {
+  getItem: async (key: string) => key.startsWith("maestro-mobile.session-preferences:") ? disk.get(key) ?? null : "en",
+  setItem: async (key: string, value: string) => { disk.set(key, value); },
+} }));
 vi.mock("../src/theme", () => ({
   useTheme: () => ({ theme: new Proxy({}, { get: () => "#000000" }) }),
   MIUIX_RADIUS: {}, MIUIX_SPACE: {}, MIUIX_TYPE: {},
@@ -43,24 +53,31 @@ declare global {
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const t = DICTIONARIES.en;
+const s = sessionListStrings.en;
+const disk = new Map<string, string>();
 const observedAt = "2026-01-01T00:00:00.000Z";
 const listHostSessions = vi.fn<(options: HostSessionListOptions) => Promise<HostSessionList>>();
+const searchMessages = vi.fn<(source: string | SessionTargetIdentity, query: HistorySearch, signal?: AbortSignal) => Promise<HistoryMatches>>();
 const push = vi.fn();
 const loadSessionHistory = vi.fn(() => new Promise<never>(() => {}));
 const renderers: ReactTestRenderer[] = [];
 const host = {
-  state: {} as Pick<AppState, "connectionGeneration" | "hostSessionList" | "hostSessionListFresh" | "workspaceWindowProjections" | "executionProjectionsLoaded" | "sessionSummaryPatches">,
-  isConnected: true, connectionState: "connected", supportsHerdrLaunch: false, listHostSessions, loadSessionHistory,
+  state: {} as Pick<AppState, "connectionGeneration" | "hostSessionList" | "hostSessionListFresh" | "workspaceWindowProjections" | "executionProjectionsLoaded" | "sessionSummaryPatches" | "dialogs" | "planRequests">,
+  hostUrl: "ws://host:4739/ws",
+  isConnected: true, connectionState: "connected", supportsHerdrLaunch: false, supportsSessionWindows: false, listHostSessions, loadSessionHistory, searchMessages,
 };
 
 beforeEach(() => {
+  disk.clear();
   host.isConnected = true;
   host.connectionState = "connected";
+  host.supportsSessionWindows = false;
   host.state = {
     connectionGeneration: 1, hostSessionList: null, hostSessionListFresh: false,
-    workspaceWindowProjections: new Map(), executionProjectionsLoaded: false, sessionSummaryPatches: new Map(),
+    workspaceWindowProjections: new Map(), executionProjectionsLoaded: false, sessionSummaryPatches: new Map(), dialogs: [], planRequests: [],
   };
   listHostSessions.mockReset();
+  searchMessages.mockReset();
   loadSessionHistory.mockClear();
   push.mockReset();
 });
@@ -93,15 +110,19 @@ function pendingPage() {
   return { promise, resolve, reject };
 }
 
+function withProviders(screen: ReactElement) {
+  return <I18nProvider><SessionPreferencesProvider hostUrl={host.hostUrl}>{screen}</SessionPreferencesProvider></I18nProvider>;
+}
+
 async function mount(screen: ReactElement) {
   let renderer!: ReactTestRenderer;
-  await act(async () => { renderer = TestRenderer.create(<I18nProvider>{screen}</I18nProvider>); });
+  await act(async () => { renderer = TestRenderer.create(withProviders(screen)); });
   renderers.push(renderer);
   return renderer;
 }
 
 async function update(renderer: ReactTestRenderer, screen: ReactElement) {
-  await act(async () => { renderer.update(<I18nProvider>{screen}</I18nProvider>); });
+  await act(async () => { renderer.update(withProviders(screen)); });
 }
 
 function nodes(renderer: ReactTestRenderer, type: string): ReactTestInstance[] {
@@ -117,8 +138,9 @@ function text(renderer: ReactTestRenderer): string[] {
 }
 
 async function press(renderer: ReactTestRenderer, label: string) {
-  const button = nodes(renderer, "TouchableOpacity").find((node) => node.props.accessibilityLabel === label
-    || node.findAll((child) => child.type === "Text" && child.children.join("") === label).length > 0);
+  const buttons = nodes(renderer, "TouchableOpacity");
+  const button = buttons.find((node) => node.props.accessibilityLabel === label)
+    ?? buttons.find((node) => node.findAll((child) => child.type === "Text" && child.children.join("") === label).length > 0);
   expect(button, `missing button ${label}`).toBeDefined();
   await act(async () => { button!.props.onPress(); });
 }
@@ -398,5 +420,252 @@ describe("scoped session list screens", () => {
     await update(renderer, <HostSessionsScreen />);
     expect(listHostSessions).toHaveBeenCalledExactlyOnceWith({ scope: "current", limit: 100 });
     expect(cards(renderer)).toEqual([]);
+  });
+});
+
+function seed(sessions: HostSessionSummary[], nextCursor?: string) {
+  host.state.hostSessionList = page(sessions, nextCursor);
+  host.state.hostSessionListFresh = true;
+}
+
+function findCard(renderer: ReactTestRenderer, session: HostSessionSummary) {
+  return nodes(renderer, "HostSessionCard").find((node) => node.props.session.endpointId === session.endpointId)!;
+}
+
+async function input(renderer: ReactTestRenderer, label: string, value: string) {
+  const field = nodes(renderer, "TextInput").find((node) => node.props.accessibilityLabel === label);
+  expect(field, `missing text input ${label}`).toBeDefined();
+  await act(async () => { field!.props.onChangeText(value); });
+}
+
+function historyHit(session: HostSessionSummary, index: number, text: string): HistoryHit {
+  return { target: session.target!, anchor: { generation: "file-g", index, itemId: `msg-${index}` }, kind: "assistant", text };
+}
+
+function withCwd(session: HostSessionSummary, cwd: string): HostSessionSummary {
+  const target = { ...session.target!, normalizedCwd: cwd };
+  return { ...session, cwd, target, targetKey: sessionTargetKey(target) };
+}
+
+describe("session list management", () => {
+  it("pins and aliases exact siblings, marks unread without changing read progress, remembers density and project collapse", async () => {
+    const first = row("same", "idle", "session", "endpoint-a");
+    const sibling = row("same", "idle", "session", "endpoint-b");
+    const lead = withCwd(row("newer"), "/other/work");
+    seed([lead, first, sibling]);
+    listHostSessions.mockResolvedValue(page([lead, first, sibling]));
+    const renderer = await mount(<HostSessionsScreen />);
+
+    await act(async () => { findCard(renderer, sibling).props.controls.onOptions(); });
+    await press(renderer, s.alias);
+    await input(renderer, s.alias, "  Sprint note  ");
+    await press(renderer, t.apply);
+    expect(findCard(renderer, sibling).props.item.title).toBe("Sprint note");
+    expect(findCard(renderer, first).props.item.title).toBe(first.title);
+    await act(async () => { findCard(renderer, sibling).props.controls.onPin(); });
+    expect(cards(renderer)).toEqual([sibling, first, lead]);
+    await act(async () => { findCard(renderer, sibling).props.controls.onOptions(); });
+    await press(renderer, s.markUnread);
+    await press(renderer, s.unread);
+    expect(cards(renderer)).toEqual([sibling]);
+    await pressSession(renderer);
+    expect(findCard(renderer, sibling).props.item.local.lastViewedAt).toEqual(expect.any(Number));
+    expect(findCard(renderer, sibling).props.item.local.readProgress).toBeUndefined();
+    expect(findCard(renderer, sibling).props.item.unread).toBe(true);
+
+    await press(renderer, t.filterCurrent);
+    await press(renderer, `${s.projectOptions}: /other/work`);
+    await press(renderer, s.pinProject);
+    expect(cards(renderer)).toEqual([lead, sibling, first]);
+    await press(renderer, `${s.collapse}: /other/work`);
+    expect(cards(renderer)).toEqual([sibling, first]);
+    await press(renderer, t.filterSessions);
+    await press(renderer, s.compact);
+    await press(renderer, s.sorting.lastViewed);
+    await press(renderer, t.apply);
+    expect(findCard(renderer, sibling).props.compact).toBe(true);
+
+    await act(async () => { renderer.unmount(); });
+    renderers.splice(renderers.indexOf(renderer), 1);
+    const restored = await mount(<HostSessionsScreen />);
+    expect(cards(restored)).toEqual([sibling, first]);
+    expect(findCard(restored, sibling).props.item.title).toBe("Sprint note");
+    expect(findCard(restored, sibling).props.compact).toBe(true);
+    await press(restored, `${s.expand}: /other/work`);
+    expect(cards(restored)).toEqual([lead, sibling, first]);
+  });
+
+  it("archives and mutes locally without hiding an exact pending decision even in a collapsed project, and undoes archive", async () => {
+    const decision = row("same", "idle", "session", "decision");
+    const sibling = row("same", "idle", "session", "sibling");
+    const review = row("review");
+    seed([sibling, decision, review]);
+    host.state.dialogs = [{ status: "pending", receivedAt: 1, target: decision.target, request: { id: "ask", sessionId: decision.id, method: "confirm" } }];
+    host.state.planRequests = [{
+      status: "pending", receivedAt: 1, target: review.target!, sessionId: review.sessionId,
+      request: { type: "desktop_plan_request", requestId: "plan", kind: "review", cwd: review.cwd, sessionId: review.sessionId, operationId: 1,
+        mode: "plan", markdown: "Plan", revision: 1, pathLabel: "Plan", availableActions: [], decisionDocuments: [], drafts: [] },
+    }];
+    listHostSessions.mockResolvedValue(page([sibling, decision, review]));
+    const renderer = await mount(<HostSessionsScreen />);
+    await act(async () => { findCard(renderer, decision).props.controls.onArchive(); });
+    expect(cards(renderer)).toEqual([decision, review, sibling]);
+    await act(async () => { findCard(renderer, review).props.controls.onArchive(); });
+    await act(async () => { findCard(renderer, decision).props.controls.onOptions(); });
+    await press(renderer, s.muteSession);
+    await press(renderer, `${s.projectOptions}: /work`);
+    await press(renderer, s.muteProject);
+    await press(renderer, `${s.collapse}: /work`);
+    expect(cards(renderer)).toEqual([decision, review]);
+    expect(findCard(renderer, decision).props.item).toMatchObject({ pending: true, muted: true, local: { archived: true, muted: true } });
+    expect(findCard(renderer, review).props.item).toMatchObject({ pending: true, muted: true, local: { archived: true } });
+    expect(host.state.dialogs[0]!.status).toBe("pending");
+    expect(host.state.planRequests[0]!.status).toBe("pending");
+
+    await press(renderer, `${s.expand}: /work`);
+    host.state.dialogs = [];
+    host.state.planRequests = [];
+    await update(renderer, <HostSessionsScreen />);
+    expect(cards(renderer)).toEqual([sibling]);
+    await press(renderer, s.archived);
+    expect(cards(renderer)).toEqual([decision, review]);
+    await press(renderer, s.undo);
+    expect(cards(renderer)).toEqual([decision]);
+    await act(async () => { findCard(renderer, decision).props.controls.onOptions(); });
+    await press(renderer, s.restoreSession);
+    expect(text(renderer)).toContain(s.noArchived);
+    await press(renderer, t.filterCurrent);
+    expect(cards(renderer)).toEqual([sibling, decision, review]);
+    expect(listHostSessions).toHaveBeenCalledExactlyOnceWith({ limit: 30 });
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it("advances a sparse local view only a bounded number of empty pages at a time, with no false empty state", async () => {
+    seed([]);
+    for (let i = 0; i <= MAX_AUTO_EMPTY_SESSION_PAGES; i++) {
+      listHostSessions.mockResolvedValueOnce(page([row(`read-${i}`)], `page-${i}`));
+    }
+    const unread = { ...row("later"), messageCount: 1, lastMessage: "Latest preview" };
+    listHostSessions.mockResolvedValueOnce(page([unread]));
+    const renderer = await mount(<HostSessionsScreen />);
+    await press(renderer, s.unread);
+    expect(cards(renderer)).toEqual([]);
+    expect(listHostSessions).toHaveBeenCalledTimes(MAX_AUTO_EMPTY_SESSION_PAGES + 1);
+    expect(text(renderer)).not.toContain(s.noUnread);
+    await press(renderer, s.moreSessions);
+    expect(listHostSessions).toHaveBeenLastCalledWith({ limit: 30, cursor: `page-${MAX_AUTO_EMPTY_SESSION_PAGES}` });
+    expect(cards(renderer)).toEqual([unread]);
+  });
+
+  it("finds an archived session on a later page and applies its pin across pages when restored", async () => {
+    const late = row("later");
+    const ordinary = row("ordinary");
+    seed([late]);
+    listHostSessions.mockResolvedValueOnce(page([ordinary], "continue")).mockResolvedValueOnce(page([late]));
+    const renderer = await mount(<HostSessionsScreen />);
+    await act(async () => { findCard(renderer, late).props.controls.onPin(); });
+    await act(async () => { findCard(renderer, late).props.controls.onArchive(); });
+    await press(renderer, t.filterAll);
+    expect(cards(renderer)).toEqual([ordinary]);
+    await press(renderer, s.archived);
+    expect(cards(renderer)).toEqual([late]);
+    expect(listHostSessions).toHaveBeenLastCalledWith({ limit: 30, cursor: "continue" });
+    await press(renderer, s.undo);
+    await press(renderer, t.filterAll);
+    expect(cards(renderer)).toEqual([late, ordinary]);
+    expect(listHostSessions).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not expose project message search on a legacy Host or infer a target from an old card", async () => {
+    const legacy = { ...row("legacy"), target: undefined };
+    seed([legacy]);
+    const renderer = await mount(<HostSessionsScreen />);
+    expect(nodes(renderer, "TouchableOpacity").some((node) => node.props.accessibilityLabel === s.searchMessages)).toBe(false);
+    expect(findCard(renderer, legacy).props.controls).toBeUndefined();
+    await pressSession(renderer);
+    expect(push).not.toHaveBeenCalled();
+    expect(searchMessages).not.toHaveBeenCalled();
+  });
+});
+
+describe("session list full-text search", () => {
+  it("requires a known project, advances empty results, and routes exact sibling hits using their unchanged anchors", async () => {
+    const first = row("same", "idle", "session", "first-endpoint");
+    const sibling = row("same", "idle", "session", "second-endpoint");
+    seed([first, withCwd(row("other"), "/other")]);
+    host.supportsSessionWindows = true;
+    const hit1 = historyHit(first, 7, "First snippet");
+    const hit2 = historyHit(sibling, 7, "Second snippet");
+    searchMessages.mockResolvedValueOnce({ matches: [], nextCursor: "scan" })
+      .mockResolvedValueOnce({ matches: [hit1], nextCursor: "more" })
+      .mockResolvedValueOnce({ matches: [hit1, hit2] });
+    const renderer = await mount(<HostSessionsScreen />);
+    await press(renderer, s.searchMessages);
+    await input(renderer, s.messageKeyword, "  needle  ");
+    await press(renderer, s.searchButton);
+    expect(searchMessages).not.toHaveBeenCalled();
+    await press(renderer, s.chooseProject);
+    await press(renderer, "/work");
+    await press(renderer, s.searchButton);
+    const signal = searchMessages.mock.calls[0]![2];
+    expect(searchMessages.mock.calls).toEqual([
+      ["/work", { keyword: "needle" }, signal], ["/work", { keyword: "needle", cursor: "scan" }, signal],
+    ]);
+    expect(text(renderer)).toContain(hit1.text);
+    await press(renderer, s.moreMessageHits);
+    expect(searchMessages).toHaveBeenLastCalledWith("/work", { keyword: "needle", cursor: "more" }, expect.any(AbortSignal));
+    expect(text(renderer).filter((value) => value === hit1.text)).toHaveLength(1);
+    await press(renderer, hit2.text);
+    expect(push).toHaveBeenCalledExactlyOnceWith({ pathname: "/session", params: {
+      id: sibling.sessionId, targetKey: sibling.targetKey, anchor: JSON.stringify(hit2.anchor), from: "sessions",
+    } });
+    expect(loadSessionHistory).not.toHaveBeenCalled();
+  });
+
+  it("does not replace a changed keyword's results with a late reply from its cancelled request", async () => {
+    const project = row("project");
+    seed([project]);
+    host.supportsSessionWindows = true;
+    let resolve!: (value: HistoryMatches) => void;
+    searchMessages.mockReturnValueOnce(new Promise((done) => { resolve = done; }))
+      .mockResolvedValueOnce({ matches: [historyHit(project, 2, "New hit")] });
+    const renderer = await mount(<HostSessionsScreen />);
+    await press(renderer, s.searchMessages);
+    await input(renderer, s.messageKeyword, "old keyword");
+    await press(renderer, s.searchButton);
+    const firstSignal = searchMessages.mock.calls[0]![2]!;
+    await input(renderer, s.messageKeyword, "new keyword");
+    expect(firstSignal.aborted).toBe(true);
+    await press(renderer, s.searchButton);
+    await act(async () => { resolve({ matches: [historyHit(project, 1, "Old hit")] }); });
+    expect(text(renderer)).toContain("New hit");
+    expect(text(renderer)).not.toContain("Old hit");
+    expect(searchMessages).toHaveBeenLastCalledWith("/work", { keyword: "new keyword" }, expect.any(AbortSignal));
+  });
+
+  it("honors the empty-search budget and aborts in-flight work when the connection generation changes", async () => {
+    const session = row("one");
+    seed([session]);
+    host.supportsSessionWindows = true;
+    for (let i = 0; i < MAX_AUTO_EMPTY_MESSAGE_PAGES; i++) {
+      searchMessages.mockResolvedValueOnce({ matches: [], nextCursor: `scan-${i}` });
+    }
+    let resolve!: (result: HistoryMatches) => void;
+    searchMessages.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    const renderer = await mount(<HostSessionsScreen />);
+    await press(renderer, s.searchMessages);
+    await input(renderer, s.messageKeyword, "needle");
+    await press(renderer, s.searchButton);
+    expect(searchMessages).toHaveBeenCalledTimes(MAX_AUTO_EMPTY_MESSAGE_PAGES);
+    expect(text(renderer)).not.toContain(s.noMessageHits);
+    await press(renderer, s.moreMessageHits);
+    const signal = searchMessages.mock.calls.at(-1)![2]!;
+    expect(signal.aborted).toBe(false);
+    host.state.connectionGeneration++;
+    await update(renderer, <HostSessionsScreen />);
+    expect(signal.aborted).toBe(true);
+    await act(async () => { resolve({ matches: [historyHit(session, 0, "Stale hit")] }); });
+    expect(text(renderer)).not.toContain("Stale hit");
+    expect(push).not.toHaveBeenCalled();
   });
 });

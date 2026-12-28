@@ -33,6 +33,25 @@ describe("recovery projection adapter", () => {
     expect(actions[0]).toMatchObject({ type: "__snapshot_transaction", events: [{ seq: 10 }] });
   });
 
+  it("records only matching workspace targets for exact inbox navigation and clears them on reset", () => {
+    const bridge = adapter([], [], []);
+    const window = {
+      sessionId: target.sessionId, endpointId: target.endpointId, cwd: target.normalizedCwd, target,
+      identity: { workspaceId: "ws", ownerId: "o", ownerNonce: "n", endpointId: "e" }, name: "window",
+      runtimeStatus: "idle" as const, status: "idle" as const, lifecycle: "settled" as const, workStatus: "idle" as const,
+      todos: [], facets: [], attention: [],
+    };
+    const projection = { schemaVersion: 1 as const, source: "workspace" as const, scope: "workspace" as const,
+      target: { workspaceId: "ws" }, epoch: "e", revision: 4, observedAt: "now", snapshot: true as const,
+      data: { windows: [window, { ...window, target: { ...target, sessionId: "wrong" } }] } };
+    projectRecoveryUpdate({ type: "bootstrap", query: "execution_projections", generation: 1, result: { revision: 4, projections: [projection] } }, bridge);
+    expect([...bridge.sessionTargets.values()]).toEqual([target]);
+    projectRecoveryUpdate({ type: "reset", generation: 2 }, bridge);
+    expect(bridge.sessionTargets.size).toBe(0);
+    projectRecoveryUpdate({ type: "event", generation: 2, event: { type: "workspace_window_projection_updated", projection, seq: 3 } }, bridge);
+    expect([...bridge.sessionTargets.values()]).toEqual([target]);
+  });
+
   it("clears pending UI events before projecting a connection reset", () => {
     const actions: AppAction[] = [];
     const flushes: string[] = [];

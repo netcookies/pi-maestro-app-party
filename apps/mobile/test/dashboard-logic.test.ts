@@ -9,8 +9,11 @@ import {
   deriveDashboardMetrics,
   getWindowContextPressure,
   isSessionListHydrated,
+  getInboxTargets,
+  projectInboxPending,
 } from "../src/dashboard-logic.js";
-import type { MonitorWindowSummary, MaestroState, MaestroScheduleSummary, SessionState, SessionUsageSummary } from "@maestro-mobile/shared";
+import { createInitialState } from "../src/app-state.js";
+import type { MonitorWindowSummary, MaestroState, MaestroScheduleSummary, NotificationRecord, SessionState, SessionUsageSummary } from "@maestro-mobile/shared";
 
 function makeWindow(overrides: Partial<MonitorWindowSummary> = {}): MonitorWindowSummary {
   return {
@@ -172,6 +175,20 @@ describe("usage aggregation helpers", () => {
   it("returns null when no session has usage entries", () => {
     expect(aggregateSessionUsage([usage("empty", { entries: 0 })])).toBeNull();
     expect(aggregateSessionUsage([])).toBeNull();
+  });
+});
+
+describe("projectInboxPending", () => {
+  it("保留队列和 wire 提醒中更早的截止时间；截止时不再投影该请求", () => {
+    const now = Date.parse("2026-11-01T00:00:00Z");
+    const target = { sessionId: "s", endpointId: "e", normalizedCwd: "/work", processGeneration: "g" };
+    const state = createInitialState();
+    state.dialogs = [{ status: "pending", receivedAt: now, target, request: { id: "ask", sessionId: "s", method: "input", timeout: 1000 } }];
+    const record: NotificationRecord = { type: "notification_event", kind: "ask_pending", seq: 1, eventId: "ask", dedupeKey: "ask",
+      sessionId: "s", target, requestId: "ask", occurredAt: new Date(now).toISOString(), title: "Ask", body: "Ask", deadlineAt: now + 500 };
+    const targets = getInboxTargets(state);
+    expect(projectInboxPending(state, targets, [record], now)).toMatchObject([{ requestId: "ask", deadlineAt: now + 500 }]);
+    expect(projectInboxPending(state, targets, [record], now + 500)).toEqual([]);
   });
 });
 

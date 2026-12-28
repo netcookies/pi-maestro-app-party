@@ -14,6 +14,7 @@ import type {
   MaestroState,
   MonitorState,
   HostSessionList,
+  NotificationRecord,
   MonitorAttentionSummary,
   MonitorWindowSummary,
   SessionExecutionSummary,
@@ -21,6 +22,10 @@ import type {
   SessionTargetIdentity,
   SessionUsageSummary,
 } from "@maestro-mobile/shared";
+import { isSessionTargetIdentity, sessionTargetKey } from "@maestro-mobile/shared";
+import type { PlanRefineState } from "@maestro-mobile/mobile-sdk";
+import type { AppState } from "./app-state";
+import type { DialogEntry } from "./extension-ui-queue";
 
 /** A session list snapshot marks target projection hydration for the active connection. */
 export function isSessionListHydrated(list: HostSessionList | null): boolean {
@@ -282,4 +287,221 @@ export function deriveDashboardMetrics(input: DashboardInput, now: Date = new Da
     waitingCount: waitingAsk + waitingPlan + waitingAttention,
     attentionGroups,
   };
+}
+
+export type InboxKind = "ask" | "planReview" | "planConfirm" | "plan" | "refine" | "failure" | "wait" | "complete" | "attention";
+export type InboxPriority = "urgent" | "high" | "normal";
+
+export interface InboxItem {
+  key: string;
+  kind: InboxKind;
+  priority: InboxPriority;
+  title?: string;
+  body?: string;
+  at?: number;
+  deadlineAt?: number;
+  longWaiting?: boolean;
+  target?: SessionTargetIdentity;
+  requestId?: string;
+  cwd?: string;
+  projectLabel?: string;
+  canOpen: boolean;
+  reviewable?: boolean;
+}
+
+export const INBOX_LONG_WAIT_MS = 5 * 60_000;
+export const INBOX_OUTCOME_WINDOW_MS = 24 * 60 * 60_000;
+const DEADLINE_SOON_MS = 60_000;
+const PRIORITY_RANK: Record<InboxPriority, number> = { urgent: 0, high: 1, normal: 2 };
+
+export function inboxTime(value: string | undefined): number | undefined {
+  const date = value ? Date.parse(value) : NaN;
+  return Number.isFinite(date) ? date : undefined;
+}
+
+function inboxText(value: string | undefined, limit: number): string | undefined {
+  return value?.trim().slice(0, limit) || undefined;
+}
+
+export function isLiveInboxTarget(target: unknown, id: string): target is SessionTargetIdentity {
+  return isSessionTargetIdentity(target) && target.sessionId === id
+    && target.endpointId !== "history" && target.processGeneration !== "persisted";
+}
+
+export interface InboxTargetInfo {
+  target: SessionTargetIdentity;
+  title?: string;
+  desktopInputAt?: string;
+}
+
+/** 只能从本连接的目标投影建立索引，绝不把历史通知的 target 当成当前在线目标。 */
+export function getInboxTargets(state: AppState, refineTarget?: SessionTargetIdentity): ReadonlyMap<string, InboxTargetInfo> {
+  const targets = new Map<string, InboxTargetInfo>();
+  const add = (target: SessionTargetIdentity | undefined, id: string, title?: string, desktopInputAt?: string) => {
+    if (!isLiveInboxTarget(target, id)) return;
+    const key = sessionTargetKey(target);
+    if (state.sessionSummaryPatches.get(key)?.patch.reset) return;
+    const existing = targets.get(key);
+    const input = state.sessionSummaryPatches.get(key)?.patch.desktopInputAt ?? desktopInputAt ?? existing?.desktopInputAt;
+    targets.set(key, { target, title: title || existing?.title, desktopInputAt: input });
+  };
+  if (state.hostSessionListFresh) {
+    for (const session of state.hostSessionList?.sessions ?? []) {
+      if (session.target?.endpointId === session.endpointId && session.runtimeStatus !== "history") {
+        add(session.target, session.sessionId, session.name ?? session.title, session.desktopInputAt);
+      }
+    }
+  }
+  for (const projection of state.workspaceWindowProjections.values()) {
+    for (const window of projection.data.windows) if (window.runtimeStatus !== "history") add(window.target, window.sessionId, window.name);
+  }
+  for (const { target, patch } of state.sessionSummaryPatches.values()) {
+    if (patch.runtimeStatus === "idle" || patch.runtimeStatus === "running") {
+      add(target, target.sessionId, state.targetedSessions.get(sessionTargetKey(target))?.title, patch.desktopInputAt);
+    }
+  }
+  for (const summary of state.sessionExecutionSummaries.values()) add(summary.target, summary.target.sessionId);
+  for (const entry of state.dialogs) if (entry.status === "pending") add(entry.target, entry.request.sessionId);
+  for (const entry of state.planRequests) if (entry.status === "pending") add(entry.target, entry.sessionId);
+  if (refineTarget) add(refineTarget, refineTarget.sessionId);
+  return targets;
+}
+
+export function inboxRequestKey(kind: InboxKind, sessionId: string, target: SessionTargetIdentity | undefined, requestId: string): string {
+  // 缺失目标的旧客户端条目只供阅读；不会与精确目标合并。
+  return JSON.stringify([kind, target ? sessionTargetKey(target) : [sessionId], requestId]);
+}
+
+export function inboxRecordKind(record: NotificationRecord): InboxKind | undefined {
+  switch (record.kind) {
+    case "ask_pending": return "ask";
+    case "plan_review_pending": return "planReview";
+    case "plan_confirm_pending": return "planConfirm";
+    case "plan_pending": return "plan";
+    case "agent_settled": return "complete";
+    case "session_error": return "failure";
+  }
+}
+
+export function isInboxDecision(kind: InboxKind): boolean {
+  return kind === "ask" || kind === "plan" || kind === "planReview" || kind === "planConfirm" || kind === "refine";
+}
+
+export function inboxRecordKey(record: Pick<NotificationRecord, "instanceId" | "eventId">): string {
+  return JSON.stringify([record.instanceId ?? null, record.eventId]);
+}
+
+/** Host uses the original session_error sequence for its normalized notification identity. */
+export function inboxSessionErrorKey(instanceId: string | undefined, sourceSeq: number | undefined): string | undefined {
+  if (instanceId === undefined || sourceSeq === undefined) return;
+  return inboxRecordKey({ instanceId, eventId: `${instanceId}:${sourceSeq}:session_error` });
+}
+
+export function inboxTargetMeta(target: SessionTargetIdentity | undefined, targets: ReadonlyMap<string, InboxTargetInfo>): Pick<InboxItem, "target" | "cwd" | "projectLabel" | "canOpen"> {
+  return {
+    target,
+    cwd: target?.normalizedCwd,
+    projectLabel: target?.normalizedCwd.split(/[\\/]+/).filter(Boolean).at(-1) ?? target?.normalizedCwd,
+    canOpen: Boolean(target && targets.has(sessionTargetKey(target))),
+  };
+}
+
+export function inboxItemFromRecord(record: NotificationRecord, targets: ReadonlyMap<string, InboxTargetInfo>): InboxItem | undefined {
+  const kind = inboxRecordKind(record);
+  if (!kind) return;
+  const target = isLiveInboxTarget(record.target, record.sessionId) ? record.target : undefined;
+  return {
+    key: inboxRecordKey(record), kind,
+    priority: kind === "failure" || record.priority === "high" ? "high" : "normal",
+    title: inboxText(record.title, 140), body: inboxText(record.body, 240),
+    at: inboxTime(record.occurredAt), requestId: record.requestId, deadlineAt: record.deadlineAt,
+    ...inboxTargetMeta(target, targets),
+  };
+}
+
+export function inboxDialogPending(entry: DialogEntry, now: number): boolean {
+  const timeout = entry.request.timeout;
+  return entry.status === "pending" && (timeout === undefined || (Number.isFinite(timeout) && timeout > 0 && now < entry.receivedAt + timeout));
+}
+
+function byInboxPriority(a: InboxItem, b: InboxItem): number {
+  return PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]
+    || (a.at ?? Number.MAX_SAFE_INTEGER) - (b.at ?? Number.MAX_SAFE_INTEGER)
+    || a.key.localeCompare(b.key);
+}
+
+export function sortInboxPending(items: readonly InboxItem[]): InboxItem[] {
+  return [...items].sort(byInboxPriority);
+}
+
+export function sortInboxHistory(items: readonly InboxItem[]): InboxItem[] {
+  return [...items].sort((a, b) => (b.at ?? 0) - (a.at ?? 0) || a.key.localeCompare(b.key));
+}
+
+/** 只从当前队列和 Refine 投影生成可处理请求；通知（包括补拉历史）不产生待决策请求。 */
+export function projectInboxPending(
+  state: AppState, targets: ReadonlyMap<string, InboxTargetInfo>, liveRecords: readonly NotificationRecord[],
+  now: number, refineState?: PlanRefineState, refineTarget?: SessionTargetIdentity,
+): InboxItem[] {
+  const metadata = new Map<string, NotificationRecord>();
+  for (const record of liveRecords) {
+    const kind = inboxRecordKind(record);
+    if (!kind || !record.requestId || !isLiveInboxTarget(record.target, record.sessionId)) continue;
+    const key = inboxRequestKey(kind, record.sessionId, record.target, record.requestId);
+    if ((metadata.get(key)?.seq ?? -1) < record.seq) metadata.set(key, record);
+  }
+  const entries = new Map<string, InboxItem>();
+  const decision = (kind: InboxKind, id: string, requestId: string, target: SessionTargetIdentity | undefined,
+    at: number | undefined, title?: string, body?: string, deadline?: number, key = inboxRequestKey(kind, id, target, requestId)) => {
+    const record = metadata.get(key);
+    const end = record?.deadlineAt === undefined ? deadline : Math.min(record.deadlineAt, deadline ?? Infinity);
+    if (end !== undefined && (!Number.isFinite(end) || end <= now)) return;
+    const since = at ?? inboxTime(record?.occurredAt);
+    const longWaiting = since !== undefined && now - since >= INBOX_LONG_WAIT_MS;
+    const urgent = longWaiting || (end !== undefined && end - now <= DEADLINE_SOON_MS);
+    entries.set(key, {
+      key, kind, priority: urgent ? "urgent" : "high", at: since, requestId, deadlineAt: end, longWaiting,
+      ...inboxTargetMeta(target, targets), title: inboxText(title, 140), body: inboxText(body, 240),
+    });
+  };
+  for (const entry of state.dialogs) {
+    if (!inboxDialogPending(entry, now)) continue;
+    const { request } = entry;
+    const target = isLiveInboxTarget(entry.target, request.sessionId) ? entry.target : undefined;
+    decision("ask", request.sessionId, request.id, target, entry.receivedAt, request.title, request.message,
+      request.timeout === undefined ? undefined : entry.receivedAt + request.timeout);
+  }
+  for (const entry of state.planRequests) {
+    if (entry.status !== "pending" || entry.request.sessionId !== entry.sessionId) continue;
+    const target = isLiveInboxTarget(entry.target, entry.sessionId) ? entry.target : undefined;
+    decision(entry.request.kind === "review" ? "planReview" : "planConfirm", entry.sessionId, entry.request.requestId,
+      target, entry.receivedAt, entry.request.pathLabel, entry.request.markdown);
+  }
+  if (refineTarget && isLiveInboxTarget(refineTarget, refineTarget.sessionId) && refineState?.kind === "live"
+    && !refineState.terminal && (refineState.snapshot.status === "opening" || refineState.snapshot.status === "running" || refineState.snapshot.status === "ready")) {
+    const { planRequestId, refineSessionId, operationId, markdown } = refineState.snapshot;
+    const related = inboxRequestKey("planReview", refineTarget.sessionId, refineTarget, planRequestId);
+    const plan = entries.get(related);
+    const key = plan?.key ?? inboxRequestKey("refine", refineTarget.sessionId, refineTarget, JSON.stringify([refineSessionId, operationId]));
+    decision("refine", refineTarget.sessionId, planRequestId, refineTarget, plan?.at, plan?.title, markdown, undefined, key);
+  }
+  const windows = state.workspaceWindowProjections.size
+    ? [...state.workspaceWindowProjections.values()].flatMap((projection) => projection.data.windows)
+    : state.monitor?.windows ?? [];
+  const decisionsByTarget = new Set([...entries.values()].filter((entry) => entry.kind === "ask" && entry.target).map((entry) => sessionTargetKey(entry.target!)));
+  for (const window of windows) {
+    const target = isLiveInboxTarget(window.target, window.sessionId) ? window.target : undefined;
+    const key = target ? sessionTargetKey(target) : windowKey(window);
+    for (const alert of window.attention ?? []) {
+      // 遥测只证明正在等待，不证明某个 request 仍可回应。
+      if (alert.code === "ask_pending" && decisionsByTarget.has(key)) continue;
+      const kind = alert.code === "ask_pending" ? "wait" : alert.severity === "error" ? "failure" : "attention";
+      const id = JSON.stringify([kind, key, alert.code]);
+      entries.set(id, {
+        key: id, kind, priority: alert.severity === "error" ? "high" : "normal",
+        title: inboxText(window.name, 140), body: inboxText(alert.message, 240), ...inboxTargetMeta(target, targets),
+      });
+    }
+  }
+  return sortInboxPending([...entries.values()]);
 }

@@ -5,111 +5,116 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
-import org.json.JSONObject
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
-import java.util.concurrent.TimeUnit
+import androidx.core.content.ContextCompat
 
 class MaestroBackgroundService : Service() {
-  private var socket: WebSocket? = null
-  private val client = OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).build()
+  private data class Guard(val id: String, val onUserStop: () -> Unit)
+
+  private var latestStartId: Int? = null
+  private var presentedGuardId: String? = null
+  private var stopAction: PendingIntent? = null
 
   companion object {
-    const val CHANNEL_ID = "maestro_background_connection"
-    const val NOTIFICATION_ID = 4739
-    const val ACTION_START = "dev.maestromobile.app.action.START_BACKGROUND_CONNECTION"
-    const val ACTION_STOP = "dev.maestromobile.app.action.STOP_BACKGROUND_CONNECTION"
-    const val EXTRA_URL = "host_url"
-    const val EXTRA_TOKEN = "host_token"
+    private const val CHANNEL_ID = "maestro_background_connection"
+    private const val NOTIFICATION_ID = 4739
+    private const val ACTION_START = "dev.maestromobile.app.action.START_BACKGROUND_CONNECTION"
+    private const val ACTION_STOP = "dev.maestromobile.app.action.STOP_BACKGROUND_CONNECTION"
+
+    // 只在主线程维护当前保活；连接与业务通知仍由 App 负责。
+    private var requestedGuard: Guard? = null
+    private var runningService: MaestroBackgroundService? = null
+
+    internal fun startGuard(context: Context, guardId: String, onUserStop: () -> Unit) {
+      val intent = Intent(context, MaestroBackgroundService::class.java).setAction(ACTION_START)
+      ContextCompat.startForegroundService(context, intent)
+      requestedGuard = Guard(guardId, onUserStop)
+    }
+
+    internal fun stopGuard(guardId: String? = null) {
+      if (guardId != null && requestedGuard?.id != guardId) return
+      requestedGuard = null
+      // 若启动命令尚未送达，留给 onStartCommand 完成前台服务提升后再退出。
+      runningService?.let { service -> service.latestStartId?.let { service.stopSelf(it) } }
+    }
   }
 
   override fun onCreate() {
     super.onCreate()
+    runningService = this
     createChannel()
-    startForeground(NOTIFICATION_ID, buildNotification("正在保持主机连接"))
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    if (intent?.action == ACTION_STOP) {
-      stopForeground(STOP_FOREGROUND_REMOVE)
-      stopSelf()
-      return START_NOT_STICKY
+    latestStartId = startId
+    val guard = requestedGuard
+    if (intent?.action == ACTION_START) {
+      startForeground(NOTIFICATION_ID, buildNotification(guard?.id))
+      presentedGuardId = guard?.id
+    } else if (intent?.action == ACTION_STOP && guard != null && presentedGuardId == guard.id &&
+      intent.data?.schemeSpecificPart == guard.id
+    ) {
+      stopGuard(guard.id)
+      guard.onUserStop()
     }
-    val url = intent?.getStringExtra(EXTRA_URL)
-    if (url != null && socket == null) {
-      val builder = Request.Builder().url(url).addHeader("User-Agent", "MaestroMobile-Background")
-      intent.getStringExtra(EXTRA_TOKEN)?.takeIf { it.isNotBlank() }?.let { builder.addHeader("Authorization", "Bearer $it") }
-      socket = client.newWebSocket(builder.build(), object : WebSocketListener() {
-        override fun onMessage(webSocket: WebSocket, text: String) {
-          handleFrame(text)
-        }
-        override fun onFailure(webSocket: WebSocket, t: Throwable, response: okhttp3.Response?) {
-          socket = null
-        }
-      })
-    }
-    // Transport ownership remains native while this service is alive. The JS bridge
-    // must stop its socket before starting this service and reconnect after stop.
-    return START_STICKY
+    if (guard == null) stopSelf(startId)
+    return START_NOT_STICKY
   }
 
   override fun onBind(intent: Intent?): IBinder? = null
 
+  override fun onTimeout(startId: Int, fgsType: Int) {
+    // 系统收回 dataSync 时间额度不是用户手动停止。
+    requestedGuard = null
+    stopSelf()
+  }
+
   override fun onDestroy() {
-    socket?.close(1000, "foreground service stopped")
-    socket = null
-    client.dispatcher.executorService.shutdown()
+    if (runningService === this) {
+      if (requestedGuard?.id == presentedGuardId) requestedGuard = null
+      runningService = null
+    }
+    stopAction?.cancel()
     stopForeground(STOP_FOREGROUND_REMOVE)
     super.onDestroy()
   }
 
-  private fun handleFrame(text: String) {
-    try {
-      val frame = JSONObject(text)
-      val type = frame.optString("type")
-      if (type != "notification_event") return
-      val title = frame.optString("title", "Maestro Mobile")
-      val body = frame.optString("body", "桌面会话有新状态")
-      val eventId = frame.optString("eventId", "").ifBlank { return }
-      val preferences = getSharedPreferences("maestro_background_notifications", MODE_PRIVATE)
-      if (preferences.getBoolean(eventId, false)) return
-      preferences.edit().putBoolean(eventId, true).apply()
-      val manager = getSystemService(NotificationManager::class.java)
-      manager.notify(eventId.hashCode(), buildNotification("$title：$body"))
-    } catch (_: Exception) {
-      // Malformed frames are ignored; foreground recovery remains authoritative.
-    }
-  }
-
   private fun createChannel() {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-    val channel = NotificationChannel(CHANNEL_ID, "后台连接", NotificationManager.IMPORTANCE_LOW).apply {
-      description = "Maestro Mobile 后台保持 Host 连接"
+    val channel = NotificationChannel(CHANNEL_ID, getString(R.string.background_guard_channel), NotificationManager.IMPORTANCE_LOW).apply {
+      description = getString(R.string.background_guard_channel_description)
       setShowBadge(false)
     }
     getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
   }
 
-  private fun buildNotification(text: String): Notification {
-    val stop = PendingIntent.getService(
-      this,
-      1,
-      Intent(this, MaestroBackgroundService::class.java).setAction(ACTION_STOP),
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
+  private fun buildNotification(guardId: String?): Notification {
+    // PendingIntent 不以 extras 区分身份，使用 data 绑定按钮对应的保活 ID。
+    val stop = guardId?.let {
+      PendingIntent.getService(
+        this,
+        1,
+        Intent(this, MaestroBackgroundService::class.java).setAction(ACTION_STOP)
+          .setData(Uri.fromParts("maestro-background-guard", it, null)),
+        PendingIntent.FLAG_IMMUTABLE,
+      )
+    }
+    if (stopAction != stop) stopAction?.cancel()
+    stopAction = stop
     return NotificationCompat.Builder(this, CHANNEL_ID)
       .setSmallIcon(android.R.drawable.stat_notify_sync)
-      .setContentTitle("Maestro Mobile")
-      .setContentText(text)
+      .setContentTitle(getString(R.string.app_name))
+      .setContentText(getString(R.string.background_guard_status))
       .setOngoing(true)
       .setCategory(NotificationCompat.CATEGORY_SERVICE)
-      .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止", stop)
+      .apply {
+        if (stop != null) addAction(android.R.drawable.ic_menu_close_clear_cancel, getString(R.string.background_guard_stop), stop)
+      }
       .build()
   }
 }

@@ -59,7 +59,7 @@ export function selectActiveAskWizard(
   directRequest: ExtensionUiRequest | undefined,
   dismissedIds: ReadonlySet<string>,
 ): ActiveAskWizard | null {
-  const fromTimeline = timelineWizard(timeline);
+  const fromTimeline = directRequest?.method === "input" ? undefined : timelineWizard(timeline);
   const directQuestions = parseAskQuestions(directRequest?.questions);
   const pairedTimeline = fromTimeline && (!directQuestions || JSON.stringify(fromTimeline.questions) === JSON.stringify(directQuestions))
     ? fromTimeline

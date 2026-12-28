@@ -33,7 +33,15 @@ import type {
 import { ExtensionUiQueue, type DialogEntry } from "./extension-ui-queue";
 import { PlanQueue, type PlanEntry } from "./plan-queue";
 import { parseHostStatusMeta, type HostStatusMeta } from "./host-status";
-import { sessionTargetKey, isSessionTargetIdentity, isSessionPresentation } from "@maestro-mobile/mobile-sdk/protocol";
+import {
+  sessionTargetKey, isSessionTargetIdentity, isSessionPresentation,
+  type MessageAnchor, type SessionWindow, type WindowQuery,
+} from "@maestro-mobile/mobile-sdk/protocol";
+import {
+  acceptsSessionPage, applyTimelineDeltas, applyTimelineItem, loadLivePage, loadSessionWindow,
+  prependLegacyHistory, replaceTimeline, setSessionReader,
+  type SessionFileWindow, type SessionReaderMode, type SessionReaderWindow,
+} from "./app-reader-state";
 
 export const MAX_SESSION_SUMMARY_PATCHES = 256;
 
@@ -48,9 +56,11 @@ export interface AppState {
   hostSessionList: HostSessionList | null;
   hostSessionListFresh: boolean;
   /** 只有当前连接接受的完整快照才能建立详情页边界；单条推送不代表历史已加载。 */
-  sessionHistory: Map<string, { target: SessionTargetIdentity; hasMore: boolean }>;
+  sessionHistory: Map<string, { target: SessionTargetIdentity; hasMore: boolean; legacyPaged?: true }>;
   /** Exact target currently loaded for each session screen. */
   activeSessionTargets: Map<string, string>;
+  /** 当前实际显示的详情目标；不从列表默认端点或快照推断。 */
+  activeSessionReaderKey: string | null;
   /** Targeted session projections retained separately so sibling endpoints cannot overwrite each other. */
   targetedSessions: Map<string, SessionState>;
   /** Latest exact-target card patches; retained so a later list load can apply them. */
@@ -61,7 +71,11 @@ export interface AppState {
   sessionExecutionRevisions: Map<string, number>;
   hostSessionUsage: Map<string, SessionUsageSummary>;
   timelines: Map<string, TimelineItem[]>;
+  /** 实时尾页独立于阅读窗口，供交互和通知继续使用。 */
   targetedTimelines: Map<string, TimelineItem[]>;
+  sessionWindows: Map<string, SessionReaderWindow>;
+  /** Host 确认的尾页范围及文件代次，不随阅读窗口平移。 */
+  sessionFileWindows: Map<string, SessionFileWindow>;
   /** Latest live error for each exact target; historical snapshots never create alerts. */
   sessionAlerts: Map<string, { code: string; message: string }>;
   maestro: MaestroState | null;
@@ -89,6 +103,7 @@ export function createInitialState(): AppState {
     hostSessionListFresh: false,
     sessionHistory: new Map(),
     activeSessionTargets: new Map(),
+    activeSessionReaderKey: null,
     targetedSessions: new Map(),
     sessionSummaryPatches: new Map(),
     sessionExecutionSummaries: new Map(),
@@ -96,6 +111,8 @@ export function createInitialState(): AppState {
     hostSessionUsage: new Map(),
     timelines: new Map(),
     targetedTimelines: new Map(),
+    sessionWindows: new Map(),
+    sessionFileWindows: new Map(),
     sessionAlerts: new Map(),
     maestro: null,
     monitor: null,
@@ -134,6 +151,25 @@ export interface SnapshotLoadEvent {
   seq?: number;
   wireSeq?: number;
   target?: SessionTargetIdentity;
+  window?: Omit<SessionWindow, "items">;
+  connectionGeneration?: number;
+}
+
+export interface SessionWindowEvent {
+  type: "__session_window";
+  target: SessionTargetIdentity;
+  page: SessionWindow;
+  direction: WindowQuery["direction"];
+  /** 发起请求时的连接代次；同一目标在重连后重开时仍能丢弃旧响应。 */
+  connectionGeneration?: number;
+  /** around 在同序位行过多时仍优先保留所选消息。 */
+  anchor?: MessageAnchor;
+}
+
+export interface SessionReaderEvent {
+  type: "__session_reader";
+  target: SessionTargetIdentity | null;
+  mode: SessionReaderMode;
 }
 
 /** 内部事件：向前追加更早的历史（懒加载翻页） */
@@ -241,6 +277,8 @@ export type AppAction =
   | SnapshotTransactionEvent
   | MaestroLoadEvent
   | HistoryPrependEvent
+  | SessionWindowEvent
+  | SessionReaderEvent
   | EventBatchEvent
   | DialogSendFailedEvent
   | LocalErrorEvent
@@ -272,19 +310,53 @@ function acceptsProjection<T extends ExecutionProjection>(existing: T | undefine
   return next.revision > existing.revision;
 }
 
+function withSessionAlert(state: AppState, key: string, alert?: { code: string; message: string }): AppState {
+  const current = state.sessionAlerts.get(key);
+  if (current?.code === alert?.code && current?.message === alert?.message) return state;
+  const sessionAlerts = new Map(state.sessionAlerts);
+  if (alert) sessionAlerts.set(key, alert);
+  else sessionAlerts.delete(key);
+  return { ...state, sessionAlerts };
+}
 
-/** 纯 reducer：处理一个 HostEvent，返回新状态（不可变更新）
- * 额外支持内部事件 __history_load（批量替换 timeline）/ __event_batch（H4 微批）/ __dialog_send_failed */
-export function reduceEvent(state: AppState, event: AppAction, deps: AppStateDeps = {}): AppState {
-  if (event && (event as EventBatchEvent).type === "__event_batch") {
-    let s = state;
-    for (const e of (event as EventBatchEvent).events) s = reduceEvent(s, e, deps);
-    return s;
+function reduceBatch(state: AppState, events: HostEvent[], deps: AppStateDeps): AppState {
+  let next = state;
+  const pending = new Map<string, { sessionId: string; key?: string; deltas: Map<string, string> }>();
+  const flush = () => {
+    for (const { sessionId, key, deltas } of pending.values()) next = applyTimelineDeltas(next, sessionId, key, deltas);
+    pending.clear();
+  };
+  for (const event of events) {
+    if (event.type !== "timeline_delta") {
+      // 终态、快照及其他事件都是顺序边界，不能跨过它们合并增量。
+      flush();
+      next = reduceEvent(next, event, deps);
+    } else if (event.delta && (!event.target || event.target.sessionId === event.sessionId)) {
+      const key = event.target ? sessionTargetKey(event.target) : undefined;
+      const scope = key === undefined ? `session:${event.sessionId}` : `target:${key}`;
+      let group = pending.get(scope);
+      if (!group) {
+        group = { sessionId: event.sessionId, key, deltas: new Map() };
+        pending.set(scope, group);
+      }
+      group.deltas.set(event.itemId, (group.deltas.get(event.itemId) ?? "") + event.delta);
+    }
   }
-  if (event.type === "__snapshot_transaction") {
-    let next = reduceEvent(state, event.snapshot, deps);
-    for (const live of event.events) next = reduceEvent(next, live, deps);
-    return next;
+  flush();
+  return next;
+}
+
+/** 纯 reducer：顺序投影 Host 事件及本地动作。 */
+export function reduceEvent(state: AppState, event: AppAction, deps: AppStateDeps = {}): AppState {
+  if (event.type === "__event_batch") return reduceBatch(state, event.events, deps);
+  if (event.type === "__session_reader") {
+    if (event.target && !isSessionTargetIdentity(event.target)) return state;
+    return setSessionReader(state, event.target ? sessionTargetKey(event.target) : null, event.mode);
+  }
+  if (event.type === "__session_window") {
+    if (!isSessionTargetIdentity(event.target) || (event.connectionGeneration !== undefined
+      && event.connectionGeneration !== state.connectionGeneration)) return state;
+    return loadSessionWindow(state, sessionTargetKey(event.target), event);
   }
   if (event.type === "__maestro_load") return { ...state, maestro: event.state };
   if (event.type === "__execution_projections_load") {
@@ -408,36 +480,24 @@ export function reduceEvent(state: AppState, event: AppAction, deps: AppStateDep
     return { ...state, sessions, targetedSessions, activeSessionTargets, hostSessionUsage, hostSessionList: event.list, hostSessionListFresh: true };
   }
 
-  if (event.type === "__snapshot_load") {
-    const targetKey = event.target ? sessionTargetKey(event.target) : undefined;
-    const sessions = new Map(state.sessions);
-    sessions.set(event.session.id, event.session);
-    const targetedSessions = new Map(state.targetedSessions);
-    const activeSessionTargets = new Map(state.activeSessionTargets);
-    const timelines = new Map(state.timelines);
-    const targetedTimelines = new Map(state.targetedTimelines);
-    const sessionHistory = new Map(state.sessionHistory);
-    const items = event.items.length > 0 ? event.items : [];
-    if (targetKey && event.target) {
-      sessionHistory.set(targetKey, { target: event.target, hasMore: event.hasMoreHistory ?? true });
-      targetedSessions.set(targetKey, event.session);
-      activeSessionTargets.set(event.session.id, targetKey);
-      targetedTimelines.set(targetKey, items);
-    } else {
-      timelines.set(event.session.id, items);
-    }
-    return {
-      ...state,
+  if (event.type === "__snapshot_load" || event.type === "__snapshot_transaction") {
+    const snapshot = event.type === "__snapshot_load" ? event : event.snapshot;
+    const { target, session, window, items } = snapshot;
+    if ((snapshot.connectionGeneration !== undefined && snapshot.connectionGeneration !== state.connectionGeneration)
+      || (target && (!isSessionTargetIdentity(target) || target.sessionId !== session.id))) return state;
+    const key = target ? sessionTargetKey(target) : undefined;
+    if (window && (!key || !acceptsSessionPage(state, key, window, items))) return state;
+    let next = window && key ? loadLivePage(state, key, window, items, true)
+      : replaceTimeline(state, session.id, key, items, false);
+    const sessions = new Map(next.sessions).set(session.id, session);
+    next = key && target ? withSessionAlert({
+      ...next,
       sessions,
-      activeSessionTargets,
-      targetedSessions,
-      timelines,
-      targetedTimelines,
-      sessionHistory,
-      sessionAlerts: targetKey
-        ? new Map([...state.sessionAlerts].filter(([key]) => key !== targetKey))
-        : state.sessionAlerts,
-    };
+      activeSessionTargets: new Map(next.activeSessionTargets).set(session.id, key),
+      targetedSessions: new Map(next.targetedSessions).set(key, session),
+      sessionHistory: new Map(next.sessionHistory).set(key, { target, hasMore: snapshot.hasMoreHistory ?? (window ? window.start > 0 : true) }),
+    }, key) : { ...next, sessions };
+    return event.type === "__snapshot_transaction" ? reduceBatch(next, event.events, deps) : next;
   }
   const queue = deps.dialogQueue;
   if (event.type === "__connection_reset") {
@@ -461,35 +521,11 @@ export function reduceEvent(state: AppState, event: AppAction, deps: AppStateDep
     const suffix = reopened ? "" : "（该 ask 已超时或已清理，无需重试）";
     return { ...state, dialogs, lastError: `${event.message}${suffix}` };
   }
-  if (event.type === "__history_load") {
-    if (event.target) {
-      const key = sessionTargetKey(event.target);
-      const targetedTimelines = new Map(state.targetedTimelines);
-      targetedTimelines.set(key, event.items.length > 0 ? event.items : []);
-      return { ...state, targetedTimelines };
-    }
-    const timelines = new Map(state.timelines);
-    timelines.set(event.sessionId, event.items.length > 0 ? event.items : []);
-    return { ...state, timelines };
-  }
-  if (event.type === "__history_prepend") {
+  if (event.type === "__history_load" || event.type === "__history_prepend") {
+    if (event.target && event.target.sessionId !== event.sessionId) return state;
     const key = event.target ? sessionTargetKey(event.target) : undefined;
-    const source = key ? state.targetedTimelines : state.timelines;
-    const existing = (key ? source.get(key) : source.get(event.sessionId)) ?? [];
-    const existingIds = new Set(existing.map((item: TimelineItem) => item.id));
-    const fresh = event.items.filter((t) => !existingIds.has(t.id));
-    if (key) {
-      const targetedTimelines = new Map(state.targetedTimelines);
-      targetedTimelines.set(key, [...fresh, ...existing]);
-      const current = state.sessionHistory.get(key);
-      if (!current || event.hasMore === undefined) return { ...state, targetedTimelines };
-      const sessionHistory = new Map(state.sessionHistory);
-      sessionHistory.set(key, { ...current, hasMore: event.hasMore });
-      return { ...state, targetedTimelines, sessionHistory };
-    }
-    const timelines = new Map(state.timelines);
-    timelines.set(event.sessionId, [...fresh, ...existing]);
-    return { ...state, timelines };
+    return event.type === "__history_load" ? replaceTimeline(state, event.sessionId, key, event.items, false)
+      : prependLegacyHistory(state, event.sessionId, key, event.items, event.hasMore);
   }
   switch (event.type) {
     case "host_status": {
@@ -638,60 +674,40 @@ export function reduceEvent(state: AppState, event: AppAction, deps: AppStateDep
     }
 
     case "timeline_item": {
+      if (event.target && event.target.sessionId !== event.sessionId) return state;
       const key = event.target ? sessionTargetKey(event.target) : undefined;
-      const timelines = key ? new Map(state.targetedTimelines) : new Map(state.timelines);
-      const items = (key ? timelines.get(key) : timelines.get(event.sessionId)) ?? [];
-      const idx = items.findIndex((t) => t.id === event.item.id);
-      const next = idx >= 0
-        ? items.map((t, i) => (i === idx ? event.item : t))
-        : (() => {
-            const last = items[items.length - 1];
-            if (last && last.kind === event.item.kind && last.text === event.item.text && event.item.kind === "user") {
-              return [...items.slice(0, -1), event.item];
-            }
-            return [...items, event.item];
-          })();
-      timelines.set(key ?? event.sessionId, next);
-      if (key) {
-        const sessionAlerts = new Map(state.sessionAlerts);
-        if (event.item.status === "failed" || event.item.isError || event.item.error) {
-          sessionAlerts.set(key, { code: event.item.error?.code ?? "session_error", message: event.item.error?.message ?? event.item.text });
-        } else if (event.item.kind === "assistant") {
-          sessionAlerts.delete(key);
-        }
-        return { ...state, targetedTimelines: timelines, sessionAlerts };
+      const file = key ? state.sessionFileWindows.get(key) : undefined;
+      if (file && event.item.anchor && file.generation !== event.item.anchor.generation) return state;
+      const next = applyTimelineItem(state, event.sessionId, key, event.item);
+      if (!key) return next;
+      if (event.item.status === "failed" || event.item.isError || event.item.error) {
+        return withSessionAlert(next, key, { code: event.item.error?.code ?? "session_error", message: event.item.error?.message ?? event.item.text });
       }
-      return { ...state, timelines };
+      return event.item.kind === "assistant" ? withSessionAlert(next, key) : next;
     }
 
     case "timeline_snapshot": {
+      if (event.target && event.target.sessionId !== event.sessionId) return state;
       const key = event.target ? sessionTargetKey(event.target) : undefined;
-      if (key) {
-        const targetedTimelines = new Map(state.targetedTimelines);
-        targetedTimelines.set(key, event.items);
-        const sessionAlerts = new Map(state.sessionAlerts);
-        sessionAlerts.delete(key);
-        // 重放替换了尾页，旧的「已到顶」结论已失效；未打开的目标仍须完成首次恢复。
-        const sessionHistory = new Map(state.sessionHistory);
-        const current = sessionHistory.get(key);
-        if (current) sessionHistory.set(key, { ...current, hasMore: true });
-        return { ...state, targetedTimelines, sessionAlerts, sessionHistory };
-      }
-      const timelines = new Map(state.timelines);
-      timelines.set(event.sessionId, event.items);
-      return { ...state, timelines };
+      const next = replaceTimeline(state, event.sessionId, key, event.items, true);
+      if (!key) return next;
+      const cleared = withSessionAlert(next, key);
+      const file = cleared.sessionFileWindows.get(key);
+      // 无代次重放可能来自 Compact，哪怕空页或旧窗口上限把所有重放行都裁掉也要复核。
+      if (file && event.seq > (file.unverifiedReplaySeq ?? -1) && (event.items.length === 0 || event.items.some((item) => !item.anchor))) return {
+        ...cleared, sessionFileWindows: new Map(cleared.sessionFileWindows).set(key, { ...file, unverifiedReplaySeq: event.seq }),
+      };
+      const current = next.sessionHistory.get(key);
+      // 仅旧协议的重放重置懒加载的提示；新协议的边界只能来自 Host 窗口。
+      return current && !current.hasMore && !file ? {
+        ...cleared, sessionHistory: new Map(next.sessionHistory).set(key, { ...current, hasMore: true }),
+      } : cleared;
     }
 
     case "timeline_delta": {
-      const key = event.target ? sessionTargetKey(event.target) : undefined;
-      const timelines = key ? new Map(state.targetedTimelines) : new Map(state.timelines);
-      const items = (key ? timelines.get(key) : timelines.get(event.sessionId)) ?? [];
-      const idx = items.findIndex((item) => item.id === event.itemId);
-      if (idx < 0) return state;
-      const updated = items.slice();
-      updated[idx] = { ...updated[idx], text: updated[idx].text + event.delta };
-      timelines.set(key ?? event.sessionId, updated);
-      return key ? { ...state, targetedTimelines: timelines } : { ...state, timelines };
+      if (!event.delta || (event.target && event.target.sessionId !== event.sessionId)) return state;
+      return applyTimelineDeltas(state, event.sessionId, event.target ? sessionTargetKey(event.target) : undefined,
+        new Map([[event.itemId, event.delta]]));
     }
 
     case "maestro_state":
@@ -775,9 +791,8 @@ export function reduceEvent(state: AppState, event: AppAction, deps: AppStateDep
 
     case "session_error": {
       if (!event.target) return { ...state, lastError: event.error.message };
+      if (event.target.sessionId !== event.sessionId) return state;
       const key = sessionTargetKey(event.target);
-      const timelines = new Map(state.targetedTimelines);
-      const items = timelines.get(key) ?? [];
       const item: TimelineItem = {
         id: `session-error-${event.seq}`,
         kind: "assistant",
@@ -787,11 +802,8 @@ export function reduceEvent(state: AppState, event: AppAction, deps: AppStateDep
         isError: true,
         status: "failed",
       };
-      const nextItems = [...items, item];
-      timelines.set(key, nextItems);
-      const sessionAlerts = new Map(state.sessionAlerts);
-      sessionAlerts.set(key, { code: event.error.code, message: event.error.message });
-      return { ...state, targetedTimelines: timelines, sessionAlerts };
+      return withSessionAlert(applyTimelineItem(state, event.sessionId, key, item), key,
+        { code: event.error.code, message: event.error.message });
     }
 
     case "command_error":

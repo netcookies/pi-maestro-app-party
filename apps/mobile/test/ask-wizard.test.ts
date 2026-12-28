@@ -47,6 +47,12 @@ describe("ask wizard source selection", () => {
   it("does not create a submit-capable wizard from timeline alone", () => {
     expect(selectActiveAskWizard([timelineAsk()], undefined, new Set())).toBeNull();
   });
+  it("does not pair a routed plain input with an unrelated timeline questionnaire", () => {
+    const input = direct({ method: "input", questions: undefined });
+    expect(selectActiveAskWizard([timelineAsk()], input, new Set())).toBeNull();
+    expect(selectActiveAskWizard([timelineAsk()], direct(), new Set())?.questions).toHaveLength(2);
+  });
+
   it("uses the direct request ID for a timeline-backed wizard response", () => {
     const request = direct({ questions: undefined });
     const active = selectActiveAskWizard([timelineAsk()], request, new Set());

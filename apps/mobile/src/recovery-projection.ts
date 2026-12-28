@@ -1,5 +1,5 @@
 import type { RecoveryUpdate } from "@maestro-mobile/mobile-sdk";
-import { isSessionTargetIdentity, sessionTargetKey, type HostEvent, type SessionTargetIdentity } from "@maestro-mobile/mobile-sdk/protocol";
+import { isSessionTargetIdentity, sessionTargetKey, type HostEvent, type SessionTargetIdentity, type WorkspaceWindowProjection } from "@maestro-mobile/mobile-sdk/protocol";
 import type { AppAction } from "./app-state";
 import { filterSessionsByVisibility } from "./host-session-pagination";
 
@@ -11,24 +11,40 @@ export interface RecoveryProjectionAdapter {
   sessionTargets: Map<string, SessionTargetIdentity>;
 }
 
+function recordWindowTargets(projection: WorkspaceWindowProjection, adapter: RecoveryProjectionAdapter) {
+  for (const { target, sessionId, endpointId, cwd } of projection.data.windows) {
+    if (isSessionTargetIdentity(target) && target.sessionId === sessionId && target.endpointId === endpointId
+      && target.normalizedCwd === cwd) adapter.sessionTargets.set(sessionTargetKey(target), target);
+  }
+}
+
 export function projectRecoveryUpdate(update: RecoveryUpdate, adapter: RecoveryProjectionAdapter): void {
   if (update.type === "reset") {
     adapter.clearPendingEvents();
     adapter.sessionTargets.clear();
     adapter.dispatch({ type: "__connection_reset", connectionGeneration: update.generation });
   } else if (update.type === "event") {
-    adapter.dispatchBuffered(update.event);
+    const event = update.event;
+    if (event.type === "workspace_window_projection_updated") recordWindowTargets(event.projection, adapter);
+    if (event.type === "session_execution_updated" && !event.reset) {
+      const target = event.summary.target;
+      adapter.sessionTargets.set(sessionTargetKey(target), target);
+    }
+    adapter.dispatchBuffered(event);
   } else if (update.type === "snapshot") {
     adapter.flushPendingEvents();
     adapter.sessionTargets.set(sessionTargetKey(update.target), update.target);
     adapter.dispatch({
       type: "__snapshot_transaction",
-      snapshot: { type: "__snapshot_load", session: update.snapshot.session, items: update.snapshot.timeline, target: update.target, hasMoreHistory: update.snapshot.hasMoreHistory },
+      snapshot: { type: "__snapshot_load", session: update.snapshot.session, items: update.snapshot.timeline, target: update.target, hasMoreHistory: update.snapshot.hasMoreHistory, window: update.snapshot.window },
       events: update.replayedEvents,
     });
   } else if (update.type === "bootstrap") {
     adapter.flushPendingEvents();
     if (update.query === "execution_projections") {
+      for (const projection of update.result.projections) {
+        if (projection.source === "workspace") recordWindowTargets(projection, adapter);
+      }
       adapter.dispatch({ type: "__execution_projections_load", projections: update.result.projections, revision: update.result.revision, connectionGeneration: update.generation });
     } else if (update.query === "maestro_state") {
       adapter.dispatch({ type: "__maestro_load", state: update.result });

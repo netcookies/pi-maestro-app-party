@@ -22,10 +22,11 @@ import {
   type DesktopPlanResponse,
 } from "@maestro-mobile/shared";
 import { HostClient, CommandFailedError, createMobileRecovery, type ConnectionState, type HostSessionListOptions, type RecoveryCoordinator, PlanRefineTracker, type PlanRefineState } from "@maestro-mobile/mobile-sdk";
-import type { MobilePlanRefineAction, HerdrRuntime } from "@maestro-mobile/mobile-sdk/protocol";
-import { beginGracePeriod, endGracePeriod, isAndroidRuntime, isIosRuntime, startBackgroundService, stopBackgroundService } from "./background-runtime";
+import type { MobilePlanRefineAction, HerdrRuntime, MessageAnchor, NotificationRecord, SessionWindow, WindowQuery } from "@maestro-mobile/mobile-sdk/protocol";
+import { SessionPreferencesProvider } from "./session-preferences";
+import { beginGracePeriod, endGracePeriod, isAndroidRuntime, isIosRuntime, startBackgroundGuard } from "./background-runtime";
 import { getConfig } from "./config";
-import { consumePlanNotificationEvent, emitInAppError } from "./notifications";
+import { emitInAppError } from "./notifications";
 import { recordDiagnostic } from "./diagnostics";
 
 import { isServerSessionPresentation, filterSessionsByVisibility } from "./host-session-pagination";
@@ -51,7 +52,22 @@ import {
   type DialogSendFailedEvent,
 } from "./app-state";
 
+export interface QuickReplyFence {
+  target: SessionTargetIdentity;
+  connectionGeneration: number;
+  receivedAt: number;
+}
+
 export interface HostStoreValue {
+  supportsSessionWindows: boolean;
+  supportsNotificationHistory: boolean;
+  notificationEvents: readonly NotificationRecord[];
+  readSessionWindow: HostClient["readSessionWindow"];
+  readToolBody: HostClient["readToolBody"];
+  searchMessages: HostClient["searchMessages"];
+  getNotificationHistory: HostClient["getNotificationHistory"];
+  applySessionWindow(target: SessionTargetIdentity, page: SessionWindow, direction: WindowQuery["direction"], fence?: { anchor?: MessageAnchor; connectionGeneration: number }): void;
+  setSessionReader(target: SessionTargetIdentity | null, mode: "follow" | "reading"): void;
   state: AppState;
   connectionState: ConnectionState;
   isConnected: boolean;
@@ -86,7 +102,7 @@ export interface HostStoreValue {
   sendAbort(sessionId: string): Promise<void>;
   getNotificationConfig(): Promise<unknown[]>;
   testNotification(providerId?: string): Promise<unknown>;
-  answerDialog(requestId: string, value: string | string[]): void;
+  answerDialog(requestId: string, value: string | string[], fence?: QuickReplyFence): boolean;
   cancelDialog(requestId: string): void;
   respondPlan(requestId: string, response: DesktopPlanResponse, target?: SessionTargetIdentity): void;
   cancelPlan(requestId: string, target?: SessionTargetIdentity): void;
@@ -151,6 +167,7 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
   const queueRef = useRef(new ExtensionUiQueue());
   const planQueueRef = useRef(new PlanQueue());
   const clientRef = useRef<HostClient | null>(null);
+  const [notificationEvents, setNotificationEvents] = useState<NotificationRecord[]>([]);
   const [connectionState, setConnectionState] = useState<ConnectionState>("disconnected");
   const [hostUrl, setHostUrl] = useState<string>("");
   const [token, setToken] = useState<string | undefined>(undefined);
@@ -161,10 +178,12 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
   const activeTargetKeysRef = useRef(new Map<string, string>());
   const recoveryRef = useRef<RecoveryCoordinator | null>(null);
   const requestFlightsRef = useRef(new Map<string, Promise<unknown>>());
-  const hostUrlRef = useRef(hostUrl);
-  const tokenRef = useRef(token);
-  hostUrlRef.current = hostUrl;
-  tokenRef.current = token;
+  const guardRef = useRef<Promise<() => void> | null>(null);
+  const releaseGuard = useCallback(() => {
+    const guard = guardRef.current;
+    guardRef.current = null;
+    if (guard) void guard.then((release) => release());
+  }, []);
 
   // H4：实时事件微批 — 同一帧内的 WS 事件合并为一次 reducer 执行，
   // 避免流式 delta 逐条触发全局重渲染。16ms 窗口上限（≈1 帧）。
@@ -187,16 +206,16 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
     flushBufferedEvents();
   }, [flushBufferedEvents]);
   const dispatchBuffered = useCallback((event: HostEvent) => {
-    if (event.type === "notification_event" && (event.kind === "plan_pending" || event.kind === "plan_review_pending" || event.kind === "plan_confirm_pending")) {
-      void consumePlanNotificationEvent({ ...event, kind: event.kind });
+    if (event.type === "notification_event") {
+      setNotificationEvents((current) => current.some((item) => item.eventId === event.eventId) ? current : [...current.slice(-199), event]);
     } else if (event.type === "extension_ui_request") {
-      recordDiagnostic({ kind: "ask", source: "host", message: event.request.message ?? event.request.title ?? event.request.method });
+      recordDiagnostic({ kind: "ask", source: "host", message: event.request.method });
     } else if (event.type === "desktop_plan_request") {
-      recordDiagnostic({ kind: "plan", source: "host", message: `${event.request.kind} plan ${event.request.requestId}` });
+      recordDiagnostic({ kind: "plan", source: "host", message: event.request.kind });
     } else if (event.type === "session_error") {
-      recordDiagnostic({ kind: "connection_error", source: "host", message: event.error.message });
+      recordDiagnostic({ kind: "connection_error", source: "host", message: event.error.code });
     } else if (event.type === "error" || event.type === "command_error") {
-      recordDiagnostic({ kind: "connection_error", source: "host", message: event.message });
+      recordDiagnostic({ kind: "connection_error", source: "host", message: event.type });
     }
 
     if ("target" in event && event.target && isSessionTargetIdentity(event.target)) {
@@ -235,16 +254,14 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
   );
   const stateRef = useRef(state);
   stateRef.current = state;
-  const [refineState, setRefineState] = useState<PlanRefineState>({ kind: "idle" });
-  const [refineTarget, setRefineTarget] = useState<SessionTargetIdentity | undefined>(undefined);
-  const refineTargetRef = useRef<SessionTargetIdentity | undefined>(undefined);
+  const [{ state: refineState, target: refineTarget }, setRefine] = useState<{ state: PlanRefineState; target?: SessionTargetIdentity }>({ state: { kind: "idle" } });
   const refineTrackerRef = useRef<PlanRefineTracker | null>(null);
   if (!refineTrackerRef.current) {
     refineTrackerRef.current = new PlanRefineTracker({
       requestSnapshot: () => {
         const live = refineTrackerRef.current?.current;
         const client = clientRef.current;
-        const target = refineTargetRef.current;
+        const target = refineTrackerRef.current?.target;
         if (!live || live.kind !== "live" || !client || !target) return;
         const action: MobilePlanRefineAction = {
           type: "plan_refine_action",
@@ -286,6 +303,7 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
   }, [targetForSession]);
 
   const connect = useCallback((url: string, tok?: string) => {
+    releaseGuard();
     clearBufferedEvents();
     requestFlightsRef.current.clear();
     const initialGeneration = Math.max(stateRef.current.connectionGeneration, recoveryRef.current?.generation ?? 0) + 1;
@@ -294,10 +312,9 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
     activeSessionRef.current = null;
     sessionTargetsRef.current.clear();
     activeTargetKeysRef.current.clear();
-    refineTargetRef.current = undefined;
-    setRefineTarget(undefined);
     refineTrackerRef.current?.reset();
-    setRefineState({ kind: "idle" });
+    setRefine({ state: { kind: "idle" } });
+    setNotificationEvents([]);
     dispatch({ type: "__connection_reset", connectionGeneration: initialGeneration });
     setHostUrl(url);
     setToken(tok);
@@ -309,19 +326,14 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
       onEvent: (event) => {
         if (event.type !== "plan_refine_snapshot" && event.type !== "plan_refine_update"
           && event.type !== "plan_refine_action_result" && event.type !== "plan_refine_terminal") return;
-        refineTargetRef.current = event.target;
-        setRefineTarget(event.target);
+        if (clientRef.current !== client || event.sessionId !== event.target.sessionId) return;
         const refineEvent = event.type === "plan_refine_snapshot" ? event.snapshot
           : event.type === "plan_refine_update" ? event.update
             : event.type === "plan_refine_action_result" ? event.result : event.terminal;
         const tracker = refineTrackerRef.current!;
-        if (event.type === "plan_refine_snapshot") {
-          const current = tracker.current;
-          if (current.kind === "live" && (current.snapshot.refineSessionId !== refineEvent.refineSessionId
-            || current.snapshot.operationId !== refineEvent.operationId)) tracker.reset();
+        if (tracker.applyForTarget(event.target, refineEvent) === "applied") {
+          setRefine({ state: tracker.current, target: tracker.target });
         }
-        tracker.apply(refineEvent);
-        setRefineState(tracker.current);
       },
       onRevisionChange: (revision) => dispatch({ type: "__revision", revision }),
       // ISS-002：断连导致的命令失败必须提示到 UI（app/session.tsx 承诺「错误由 store.lastError 提示」，
@@ -345,7 +357,12 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
       initialGeneration,
       currentSessionsOnly: true,
       onUpdate: (update) => {
-        if (update.type === "reset") clearBufferedEvents();
+        if (update.type === "reset") {
+          clearBufferedEvents();
+          refineTrackerRef.current?.reset();
+          setRefine({ state: { kind: "idle" } });
+          setNotificationEvents([]);
+        }
         projectRecoveryUpdate(update, { dispatch, flushPendingEvents, clearPendingEvents: clearBufferedEvents, dispatchBuffered, sessionTargets: sessionTargetsRef.current });
         if (update.type === "bootstrap") {
           const identity = startupCacheIdentity(url, tok);
@@ -356,9 +373,10 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
       },
     });
     client.connect();
-  }, [clearBufferedEvents, dispatchBuffered, flushPendingEvents, targetForSession]);
+  }, [clearBufferedEvents, dispatchBuffered, flushPendingEvents, releaseGuard]);
 
   const disconnect = useCallback(() => {
+    releaseGuard();
     clearBufferedEvents();
     requestFlightsRef.current.clear();
     recoveryRef.current?.dispose();
@@ -370,21 +388,20 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
     activeSessionRef.current = null;
     sessionTargetsRef.current.clear();
     activeTargetKeysRef.current.clear();
-    refineTargetRef.current = undefined;
-    setRefineTarget(undefined);
     refineTrackerRef.current?.reset();
-    setRefineState({ kind: "idle" });
+    setRefine({ state: { kind: "idle" } });
+    setNotificationEvents([]);
     dispatch({ type: "__connection_reset", connectionGeneration: stateRef.current.connectionGeneration + 1 });
     setConnectionState("disconnected");
-  }, [clearBufferedEvents]);
+  }, [clearBufferedEvents, releaseGuard]);
 
   useEffect(() => {
     const subscription = require("react-native").AppState.addEventListener("change", (nextState: string) => {
       if (nextState === "active") {
+        releaseGuard();
         void endGracePeriod();
         const client = clientRef.current;
         if (!client) return;
-        if (isAndroidRuntime() && getConfig().backgroundConnectionMode === "best_effort") void stopBackgroundService();
         if (!client.isConnected || !client.isProtocolReady) {
           client.reconnectNow();
           return;
@@ -394,13 +411,24 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
       }
       if (nextState === "background" || nextState === "inactive") {
         if (isAndroidRuntime() && getConfig().backgroundConnectionMode === "best_effort") {
-          clientRef.current?.suspend();
-          void startBackgroundService(hostUrlRef.current, tokenRef.current);
+          const client = clientRef.current;
+          if (!client || guardRef.current) return;
+          // 前台服务仅保活，协议、通知静音与目标隔离仍由同一 SDK 连接维护。
+          const guard = startBackgroundGuard(() => {
+            if (guardRef.current === guard && clientRef.current === client) client.suspend();
+          }).catch(() => {
+            recordDiagnostic({ kind: "local", source: "background", message: "background_guard_unavailable" });
+            return () => {};
+          });
+          guardRef.current = guard;
         } else if (isIosRuntime() && getConfig().backgroundConnectionMode === "best_effort") void beginGracePeriod();
       }
     });
-    return () => subscription?.remove();
-  }, []);
+    return () => {
+      subscription?.remove();
+      releaseGuard();
+    };
+  }, [releaseGuard]);
 
   const activate = useCallback(() => {
     const client = clientRef.current;
@@ -492,6 +520,25 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
     }
     return visibleList;
   }, [getClient, hostUrl, token]);
+
+  const reading = useMemo<Pick<HostStoreValue, "readSessionWindow" | "readToolBody" | "getNotificationHistory" | "searchMessages" | "applySessionWindow" | "setSessionReader">>(() => ({
+    readSessionWindow: (...args) => getClient().readSessionWindow(...args),
+    readToolBody: (...args) => getClient().readToolBody(...args),
+    getNotificationHistory: (...args) => getClient().getNotificationHistory(...args),
+    searchMessages: async (...args) => {
+      const client = getClient();
+      const page = await client.searchMessages(...args);
+      if (client !== clientRef.current) throw new Error("Host changed during search");
+      for (const hit of page.matches) sessionTargetsRef.current.set(sessionTargetKey(hit.target), hit.target);
+      return page;
+    },
+    applySessionWindow: (target, page, direction, fence) => {
+      if (!sessionTargetsRef.current.has(sessionTargetKey(target)) || (fence && fence.connectionGeneration !== recoveryRef.current?.generation)) return;
+      flushPendingEvents();
+      dispatch({ type: "__session_window", target, page, direction, ...fence });
+    },
+    setSessionReader: (target, mode) => dispatch({ type: "__session_reader", target, mode }),
+  }), [getClient, flushPendingEvents]);
 
   const refreshMaestroState = useCallback(async (): Promise<MaestroState | null> => {
     const requestGeneration = stateRef.current.connectionGeneration;
@@ -749,7 +796,21 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const answerDialog = useCallback(
-    (requestId: string, value: string | string[]) => actions.answerDialog(requestId, value),
+    (requestId: string, value: string | string[], fence?: QuickReplyFence) => {
+      const entry = queueRef.current.get(requestId);
+      if (entry?.status !== "pending") return false;
+      if (fence) {
+        const { request, target, receivedAt } = entry;
+        if (!clientRef.current?.isProtocolReady || recoveryRef.current?.generation !== fence.connectionGeneration
+          || stateRef.current.connectionGeneration !== fence.connectionGeneration || receivedAt !== fence.receivedAt
+          || !target || target.sessionId !== request.sessionId || sessionTargetKey(target) !== sessionTargetKey(fence.target)
+          || request.method !== "input" || request.quickReply !== "plain_text" || request.questions || request.options
+          || typeof value !== "string" || !value.trim() || value.length > 2048
+          || (request.timeout !== undefined && !(Date.now() - receivedAt < request.timeout))) return false;
+      }
+      actions.answerDialog(requestId, value);
+      return queueRef.current.get(requestId)?.status === "answered";
+    },
     [actions],
   );
   const cancelDialog = useCallback(
@@ -800,6 +861,10 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
 
   const value = useMemo<HostStoreValue>(
     () => ({
+      ...reading,
+      supportsSessionWindows: clientRef.current?.supportsSessionWindows ?? false,
+      supportsNotificationHistory: clientRef.current?.hasCapability("notification_history") ?? false,
+      notificationEvents,
       state,
       connectionState,
       isConnected: connectionState === "connected",
@@ -850,10 +915,14 @@ export function HostStoreProvider({ children }: { children: React.ReactNode }) {
       supportsHerdrSettings,
       supportsHerdrSessionClose,
     }),
-    [state, connectionState, hostUrl, token, connect, disconnect, activate, listHostSessions, refreshMaestroState, refreshMonitor, refreshExecutionProjections, loadSessionHistory, selectSessionTarget, loadMoreHistory, controlGoal, searchHistory, listModels, listSkills, getMaestroSettings, updateMaestroSettings, fetchSessionUsage, setModel, setThinking, sendPrompt, sendSteer, followUp, sendAbort, getNotificationConfig, testNotification, answerDialog, cancelDialog, respondPlan, cancelPlan, supportsRefine, refineState, refineTarget, sendRefineAction, clearError, getHerdrStatus, getHerdrSettings, updateHerdrSettings, closeHerdrSession, closeAllHerdrSessions, launchPiSession],
+    [reading, notificationEvents, state, connectionState, hostUrl, token, connect, disconnect, activate, listHostSessions, refreshMaestroState, refreshMonitor, refreshExecutionProjections, loadSessionHistory, selectSessionTarget, loadMoreHistory, controlGoal, searchHistory, listModels, listSkills, getMaestroSettings, updateMaestroSettings, fetchSessionUsage, setModel, setThinking, sendPrompt, sendSteer, followUp, sendAbort, getNotificationConfig, testNotification, answerDialog, cancelDialog, respondPlan, cancelPlan, supportsRefine, refineState, refineTarget, sendRefineAction, clearError, getHerdrStatus, getHerdrSettings, updateHerdrSettings, closeHerdrSession, closeAllHerdrSessions, launchPiSession],
   );
 
-  return <HostStoreContext.Provider value={value}>{children}</HostStoreContext.Provider>;
+  return (
+    <HostStoreContext.Provider value={value}>
+      <SessionPreferencesProvider hostUrl={hostUrl} token={token}>{children}</SessionPreferencesProvider>
+    </HostStoreContext.Provider>
+  );
 }
 
 export function useHost(): HostStoreValue {

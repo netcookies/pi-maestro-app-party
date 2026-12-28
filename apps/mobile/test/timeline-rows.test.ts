@@ -48,4 +48,41 @@ describe("buildTimelineRows", () => {
     expect(rows[0]).toMatchObject({ type: "tool_group", status: "running" });
     expect(source[0]?.status).toBe("running");
   });
+
+  it("dialogue mode retains all failures but omits notices, thinking and non-error tools", () => {
+    const rows = buildTimelineRows([
+      item("question", { kind: "user" }), item("thinking", { kind: "thinking" }), item("notice", { kind: "notice" }),
+      item("continuation", { kind: "user", text: "Continue the active goal: test" }), item("tool"),
+      item("tool-error", { isError: true }), item("failure", { kind: "assistant", text: "", status: "failed" }),
+      item("answer", { kind: "assistant" }),
+    ], "dialogue");
+    expect(rows.map((row) => row.type === "item" ? row.item.id : row.id)).toEqual(["question", "tool-error", "failure", "answer"]);
+  });
+
+  it("shows only errors, notices and interactions in the important-events filter", () => {
+    const rows = buildTimelineRows([item("ok"), item("thinking", { kind: "thinking" }), item("ask", { toolName: "ask-user-question" }),
+      item("notice", { kind: "notice" }), item("broken", { isError: true }), item("ordinary", { kind: "assistant" })], "important");
+    expect(rows.map((row) => row.type === "item" ? row.item.id : row.id)).toEqual(["ask", "notice", "broken"]);
+  });
+
+  it("isolates an exact tool hit from its group, preserving both adjacent groups", () => {
+    const source = [item("a"), item("b"), item("hit"), item("d"), item("e")];
+    const rows = buildTimelineRows(source, "all", [], "hit");
+    expect(rows.map((row) => row.type === "item" ? row.item.id : row.id)).toEqual(["a", "hit", "d"]);
+    expect(rows[1]).toMatchObject({ type: "item", item: source[2] });
+  });
+
+  it("keeps unchanged row and group identities over a 600-item streaming pressure run", () => {
+    const source = Array.from({ length: 600 }, (_, index) => item(`message-${index}`, { kind: index % 4 < 2 ? "tool" : "assistant" }));
+    let rows = buildTimelineRows(source);
+    const reference = rows.slice(0, -1);
+    for (let step = 0; step < 500; step++) {
+      source[599] = { ...source[599]!, text: `stream-${step}` };
+      const next = buildTimelineRows(source, "all", rows);
+      expect(next).not.toBe(rows);
+      expect(next.slice(0, -1).every((row, index) => row === reference[index])).toBe(true);
+      rows = next;
+    }
+    expect(buildTimelineRows(source, "all", rows)).toBe(rows);
+  });
 });

@@ -129,8 +129,14 @@ describe("host session pagination", () => {
       { ...session("same", "one"), target, targetKey: JSON.stringify([target.sessionId, target.endpointId, target.normalizedCwd, target.processGeneration]), runtimeStatus: "idle" as const },
       { ...session("same", "two"), target: sibling, targetKey: JSON.stringify([sibling.sessionId, sibling.endpointId, sibling.normalizedCwd, sibling.processGeneration]), runtimeStatus: "idle" as const },
     ];
-    const result = patchHostSessionSummary(current, target, { runtimeStatus: "running", activeSince: "2026-01-01T00:00:00.000Z", messageCount: 7 }, 3);
-    expect(result[0]).toMatchObject({ runtimeStatus: "running", messageCount: 7, activeSince: "2026-01-01T00:00:00.000Z" });
+    const result = patchHostSessionSummary(current, target, {
+      runtimeStatus: "running", activeSince: "2026-01-01T00:00:00.000Z", messageCount: 7,
+      lastMessage: "Latest bounded preview", lastUserMessageAt: "2026-01-01T00:00:01.000Z", desktopInputAt: "2026-01-01T00:00:02.000Z",
+    }, 3);
+    expect(result[0]).toMatchObject({
+      runtimeStatus: "running", messageCount: 7, activeSince: "2026-01-01T00:00:00.000Z",
+      lastMessage: "Latest bounded preview", lastUserMessageAt: "2026-01-01T00:00:01.000Z", desktopInputAt: "2026-01-01T00:00:02.000Z",
+    });
     expect(result[1]).toBe(current[1]);
   });
 
@@ -143,6 +149,9 @@ describe("host session pagination", () => {
       runtimeStatus: "running" as const,
       activeSince: "2026-01-01T00:00:00.000Z",
       lastActivityAt: "2026-01-01T00:00:01.000Z",
+      lastMessage: "prior preview",
+      lastUserMessageAt: "2026-01-01T00:00:01.000Z",
+      desktopInputAt: "2026-01-01T00:00:02.000Z",
       messageCount: 7,
       usage: { input: 10, output: 5, cacheRead: 2, cacheWrite: 1, totalTokens: 18, cost: 0.2 },
       totalTokens: 18,
@@ -159,6 +168,9 @@ describe("host session pagination", () => {
     expect(patched).not.toHaveProperty("context");
     expect(patched.activeSince).toBeUndefined();
     expect(patched.lastActivityAt).toBeUndefined();
+    expect(patched.lastMessage).toBeUndefined();
+    expect(patched.lastUserMessageAt).toBeUndefined();
+    expect(patched.desktopInputAt).toBeUndefined();
   });
 
   it("does not let an exact-target event patch a legacy row by sessionId fallback", () => {

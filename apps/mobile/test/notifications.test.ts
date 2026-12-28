@@ -1,146 +1,147 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import type { NotificationResponse } from "expo-notifications";
 
-// Mock AsyncStorage
-const storage = new Map<string, string>();
-vi.mock("@react-native-async-storage/async-storage", () => ({
-  default: {
-    getItem: vi.fn(async (key: string) => storage.get(key) ?? null),
-    setItem: vi.fn(async (key: string, val: string) => { storage.set(key, val); }),
-  },
+const mocks = vi.hoisted(() => ({
+  storage: new Map<string, string>(),
+  nativeState: { currentState: "active" },
+  platform: { OS: "ios" },
+  schedule: vi.fn(async (_notification: unknown) => "notification"),
+  setCategory: vi.fn(async (_id: string, _actions: unknown) => ({})),
+  setChannel: vi.fn(async (_id: string, _channel: unknown) => ({})),
+  lastResponse: vi.fn(async (): Promise<NotificationResponse | null> => null),
+  clearResponse: vi.fn(async () => {}),
+  onResponse: vi.fn((_listener: (response: NotificationResponse) => void) => ({ remove: vi.fn() })),
 }));
 
-// Mock expo-notifications
-const scheduledNotifications: unknown[] = [];
+vi.mock("react-native", () => ({ AppState: mocks.nativeState, Platform: mocks.platform }));
+vi.mock("@react-native-async-storage/async-storage", () => ({
+  default: {
+    getItem: vi.fn(async (key: string) => mocks.storage.get(key) ?? null),
+    setItem: vi.fn(async (key: string, value: string) => { mocks.storage.set(key, value); }),
+  },
+}));
 vi.mock("expo-notifications", () => ({
   setNotificationHandler: vi.fn(),
   getPermissionsAsync: vi.fn(async () => ({ granted: true })),
   requestPermissionsAsync: vi.fn(async () => ({ granted: true })),
-  scheduleNotificationAsync: vi.fn(async (notif: unknown) => {
-    scheduledNotifications.push(notif);
-    return "notif-id-123";
-  }),
+  scheduleNotificationAsync: mocks.schedule,
+  setNotificationCategoryAsync: mocks.setCategory,
+  setNotificationChannelAsync: mocks.setChannel,
+  getLastNotificationResponseAsync: mocks.lastResponse,
+  clearLastNotificationResponseAsync: mocks.clearResponse,
+  addNotificationResponseReceivedListener: mocks.onResponse,
+  DEFAULT_ACTION_IDENTIFIER: "default-action",
   IosAuthorizationStatus: { PROVISIONAL: 3 },
+  AndroidNotificationPriority: { DEFAULT: "default", HIGH: "high" },
+  AndroidImportance: { DEFAULT: 3, HIGH: 4 },
+  AndroidNotificationVisibility: { PRIVATE: 0 },
 }));
-
-// Mock haptics
-vi.mock("../src/utils/haptics", () => ({
-  hapticNotificationSuccess: vi.fn(),
-  hapticImpactMedium: vi.fn(),
-}));
+vi.mock("../src/utils/haptics", () => ({ hapticNotificationSuccess: vi.fn(), hapticImpactMedium: vi.fn() }));
 
 import {
-  notifyPendingAsk,
-  notifyAgentSettled,
-  setActiveViewingSession,
-  onInAppBanner,
-  setNotificationSettings,
-  getNotificationSettings,
-  initNotificationService,
-  consumePlanNotificationEvent,
+  deliverInboxNotification, getNotificationSettings, initNotificationService, onInAppBanner, readInboxNotificationResponse,
+  setActiveViewingSession, setNotificationSettings, subscribeInboxNotificationResponses, INBOX_UNLOCK_ACTION,
 } from "../src/notifications";
+import { inboxNotificationPointer } from "../src/notification-inbox";
 
-describe("notifications service", () => {
-  beforeEach(() => {
-    storage.clear();
-    scheduledNotifications.length = 0;
-    setActiveViewingSession(null);
+const pointer = inboxNotificationPointer("inbox-abc-1");
+const options = {
+  banner: { id: pointer.ticket, type: "ask" as const, title: "private prompt", body: "private input", pointer },
+  targetKey: "exact-target-a",
+  priority: "high" as const,
+  systemTitle: "Maestro · Decision inbox",
+  systemBody: "Open the app for details.",
+  unlockLabel: "Unlock to reply",
+  channels: { high: "Decision and failure alerts", normal: "Completion and waiting alerts" },
+  stillCurrent: () => true,
+  canReply: () => true,
+};
+
+function response(data: unknown, actionIdentifier = "default-action", extras: Partial<NotificationResponse> = {}): NotificationResponse {
+  return {
+    actionIdentifier,
+    notification: { date: Date.now(), request: {
+      identifier: pointer.ticket,
+      content: { data, categoryIdentifier: "MAESTRO_INBOX_PLAIN_TEXT" },
+    } },
+    ...extras,
+  } as NotificationResponse;
+}
+
+beforeEach(() => {
+  mocks.schedule.mockClear();
+  mocks.platform.OS = "ios";
+  mocks.nativeState.currentState = "active";
+  setActiveViewingSession(null);
+});
+
+describe("安全通知服务", () => {
+  it("只在已解锁的应用内显示正文，OS 通知只含匿名票与通用文案", async () => {
+    const banner = vi.fn();
+    const unsubscribe = onInAppBanner(banner);
+    await deliverInboxNotification(options);
+    unsubscribe();
+    expect(banner).toHaveBeenCalledExactlyOnceWith(options.banner);
+    const scheduled = mocks.schedule.mock.calls[0][0];
+    expect(JSON.stringify(scheduled)).not.toMatch(/private|exact-target/);
+    expect(scheduled).toMatchObject({ identifier: pointer.ticket, content: { data: pointer, priority: "high", categoryIdentifier: "MAESTRO_INBOX_PLAIN_TEXT" } });
+    expect(mocks.setCategory).toHaveBeenCalledWith("MAESTRO_INBOX_PLAIN_TEXT", [{
+      identifier: INBOX_UNLOCK_ACTION,
+      buttonTitle: "Unlock to reply",
+      options: { isAuthenticationRequired: true, opensAppToForeground: true },
+    }]);
   });
 
-  it("dispatches in-app banner and schedules system notification for pending ask", async () => {
-    let capturedBanner: any = null;
-    const unsub = onInAppBanner((b) => {
-      capturedBanner = b;
-    });
-
-    await notifyPendingAsk(
-      "session-1",
-      "call-abc",
-      "确认部署",
-      "是否开始部署到预发布环境？",
-      "my-project",
-    );
-
-    expect(capturedBanner).toBeTruthy();
-    expect(capturedBanner?.type).toBe("ask");
-    expect(capturedBanner?.sessionId).toBe("session-1");
-    expect(capturedBanner?.title).toContain("my-project");
-
-    expect(scheduledNotifications.length).toBe(1);
-    expect((scheduledNotifications[0] as any).content.title).toContain("my-project");
-    expect((scheduledNotifications[0] as any).content.data).toEqual({
-      type: "ask",
-      sessionId: "session-1",
-      toolCallId: "call-abc",
-    });
-
-    // 再次调用相同 toolCallId 应被去重过滤
-    await notifyPendingAsk("session-1", "call-abc", "确认部署", "重复提问");
-    expect(scheduledNotifications.length).toBe(1);
-
-    unsub();
+  it("旧单参详情或同 sessionId sibling 不误抑制，精确目标前台不重复提醒", async () => {
+    const banner = vi.fn();
+    const unsubscribe = onInAppBanner(banner);
+    setActiveViewingSession("session");
+    await deliverInboxNotification(options);
+    setActiveViewingSession("session", "other-endpoint");
+    await deliverInboxNotification(options);
+    setActiveViewingSession("session", options.targetKey);
+    await deliverInboxNotification(options);
+    expect(banner).toHaveBeenCalledTimes(2);
+    expect(mocks.schedule).toHaveBeenCalledTimes(2);
+    unsubscribe();
   });
 
-  it("suppresses banners and schedules when user is actively viewing that session", async () => {
-    let capturedBanner: any = null;
-    const unsub = onInAppBanner((b) => {
-      capturedBanner = b;
-    });
-
-    setActiveViewingSession("session-viewing");
-
-    await notifyPendingAsk(
-      "session-viewing",
-      "call-xyz",
-      "操作确认",
-      "无需弹窗打扰",
-    );
-
-    // 用户正停留在该页面时，不弹横幅，仅保留原地触觉反馈
-    expect(capturedBanner).toBeNull();
-    unsub();
+  it("Android 和未声明快捷资格不得注册回复类别，异步权限检查后复验生命周期", async () => {
+    mocks.platform.OS = "android";
+    await deliverInboxNotification(options);
+    expect(mocks.schedule.mock.calls[0][0]).not.toMatchObject({ content: { categoryIdentifier: expect.any(String) } });
+    expect(mocks.setChannel).toHaveBeenCalledWith("maestro-inbox-high", { name: options.channels.high, importance: 4, lockscreenVisibility: 0 });
+    expect(mocks.schedule.mock.calls[0][0]).toMatchObject({ trigger: { channelId: "maestro-inbox-high" } });
+    mocks.platform.OS = "ios";
+    await deliverInboxNotification({ ...options, canReply: () => false });
+    expect(mocks.schedule.mock.calls[1][0]).not.toMatchObject({ content: { categoryIdentifier: expect.any(String) } });
+    const stillCurrent = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    await deliverInboxNotification({ ...options, stillCurrent });
+    expect(mocks.schedule).toHaveBeenCalledTimes(2);
   });
 
-  it("schedules agent settled notification and respects rate limit", async () => {
-    let capturedBanner: any = null;
-    const unsub = onInAppBanner((b) => {
-      capturedBanner = b;
-    });
-
-    await notifyAgentSettled("session-2", "project-x", "已完成优化工作");
-
-    expect(capturedBanner).toBeTruthy();
-    expect(capturedBanner?.type).toBe("settled");
-    expect(scheduledNotifications.length).toBe(1);
-
-    // 短时间内同会话限频，不重复调度系统通知
-    await notifyAgentSettled("session-2", "project-x", "第二次汇报");
-    expect(scheduledNotifications.length).toBe(1);
-
-    unsub();
+  it("支持系统实时与冷启动点击，拒绝旧文本响应、未知操作与不匹配票", async () => {
+    expect(readInboxNotificationResponse(response(pointer, INBOX_UNLOCK_ACTION), true)).toEqual({ pointer, action: "unlock", liveResponse: true });
+    expect(readInboxNotificationResponse(response(pointer, INBOX_UNLOCK_ACTION, { userText: "saved response" }), true)).toBeUndefined();
+    expect(readInboxNotificationResponse(response({ ...pointer, ticket: "inbox-wrong-1" }), true)).toBeUndefined();
+    expect(readInboxNotificationResponse(response(pointer, "approve"), true)).toBeUndefined();
+    expect(readInboxNotificationResponse(response({ type: "ask", sessionId: "old" }), false)).toEqual({ action: "open", liveResponse: false });
+    mocks.lastResponse.mockResolvedValueOnce(response(pointer));
+    const listener = vi.fn();
+    const unsubscribe = subscribeInboxNotificationResponses(listener);
+    await Promise.resolve();
+    expect(listener).toHaveBeenCalledWith({ pointer, action: "open", liveResponse: false }, pointer.ticket);
+    mocks.onResponse.mock.lastCall?.[0](response(pointer, INBOX_UNLOCK_ACTION));
+    expect(listener).toHaveBeenCalledWith({ pointer, action: "unlock", liveResponse: true }, pointer.ticket);
+    expect(mocks.clearResponse).toHaveBeenCalled();
+    unsubscribe();
   });
 
-  it("deduplicates plan pending notifications by eventId", async () => {
-    let captured = 0;
-    const unsub = onInAppBanner(() => { captured += 1; });
-    await consumePlanNotificationEvent({ type: "notification_event", eventId: "plan-event-1", dedupeKey: "plan-key-1", kind: "plan_review_pending", sessionId: "plan-session", title: "Plan 等待评审", body: "请处理", });
-    await consumePlanNotificationEvent({ type: "notification_event", eventId: "plan-event-1", dedupeKey: "plan-key-1", kind: "plan_review_pending", sessionId: "plan-session", title: "Plan 等待评审", body: "请处理", });
-    expect(captured).toBe(1);
-    unsub();
-  });
-  it("respects preference settings", async () => {
-    await setNotificationSettings({ askEnabled: false });
-    expect(getNotificationSettings().askEnabled).toBe(false);
-
-    let capturedBanner: any = null;
-    const unsub = onInAppBanner((b) => {
-      capturedBanner = b;
-    });
-
-    await notifyPendingAsk("session-3", "call-off", "测试关闭", "内容");
-    expect(capturedBanner).toBeNull();
-    expect(scheduledNotifications.length).toBe(0);
-
-    unsub();
-    await setNotificationSettings({ askEnabled: true });
+  it("沿用旧偏好键，并只持久化开关布尔值", async () => {
+    mocks.storage.set("maestro-mobile.notif-ask-enabled", "false");
+    await initNotificationService();
+    expect(getNotificationSettings()).toMatchObject({ ready: true, askEnabled: false, settledEnabled: true });
+    await setNotificationSettings({ failureEnabled: false, quietDesktop: false, askEnabled: true });
+    expect([...mocks.storage.values()]).toEqual(["true", "false", "false"]);
   });
 });

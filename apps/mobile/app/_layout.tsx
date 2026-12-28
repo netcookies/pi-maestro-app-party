@@ -21,10 +21,7 @@ import { loadConfig } from "../src/config";
 import { useEffect, useRef } from "react";
 import * as Camera from "expo-camera";
 import * as ImagePicker from "expo-image-picker";
-import { useRouter } from "expo-router";
-import { useHost } from "../src/store";
-import { initNotificationService, notifyPendingAsk, notifyAgentSettled } from "../src/notifications";
-import * as Notifications from "expo-notifications";
+import { DecisionInboxProvider } from "../src/decision-inbox";
 import { InAppNotificationBanner } from "../src/components/InAppNotificationBanner";
 
 const NativeStack = createNativeStackNavigator();
@@ -63,78 +60,17 @@ function RootNavigator() {
   );
 }
 
-function NotificationWatcher() {
-  const { state, isConnected } = useHost();
-
-  // Ask 待办通知与完成通知均由 Host 事件流投影 state 驱动。
-
-  // 监听 Ask 待办状态并触发系统通知（extension-ui 队列 pending 弹窗）
-  useEffect(() => {
-    for (const dialog of state.dialogs) {
-      if (dialog.status !== "pending") continue;
-      void notifyPendingAsk(
-        dialog.request.sessionId,
-        dialog.request.id,
-        dialog.request.title ?? "桌面会话",
-        dialog.request.message ?? "需要您的操作确认",
-      );
-    }
-  }, [state.dialogs]);
-
-  // 监听 Agent 完成结算状态并触发完成通知（streaming → idle 收敛即一轮完成）
-  const prevStreaming = useRef<Set<string>>(new Set());
-  useEffect(() => {
-    const nowStreaming = new Set<string>();
-    for (const session of state.sessions.values()) {
-      if (session.runState === "streaming") nowStreaming.add(session.id);
-    }
-    for (const id of prevStreaming.current) {
-      if (nowStreaming.has(id)) continue;
-      const session = state.sessions.get(id);
-      if (!session || session.runState === "error" || session.runState === "aborting") continue;
-      void notifyAgentSettled(id, session.title || "桌面会话");
-    }
-    prevStreaming.current = nowStreaming;
-  }, [state.sessions]);
-
-  // 断线时清空记录（防重连后误判「刚完成」重复弹通知）
-  useEffect(() => {
-    if (!isConnected) prevStreaming.current = new Set();
-  }, [isConnected]);
-
-  return null;
-}
-
 export default function RootLayout() {
   const permissionsRequested = useRef(false);
   const [, requestCameraPermission] = Camera.useCameraPermissions();
-  const router = useRouter();
 
-  // 监听系统通知点击跳转
-  useEffect(() => {
-    const subscription = Notifications.addNotificationResponseReceivedListener((response) => {
-      try {
-        const data = response.notification.request.content.data;
-        const sessionId = typeof data?.sessionId === "string" ? data.sessionId : null;
-        if (sessionId) {
-          router.push({
-            pathname: "/session",
-            params: { id: sessionId },
-          });
-        }
-      } catch {}
-    });
-    return () => subscription.remove();
-  }, [router]);
-
-  // Ask once at app entry. Camera and library are independent; neither implies microphone access.
+  // 相机与图库权限互相独立；系统通知权限由设置页主动请求。
   useEffect(() => {
     if (permissionsRequested.current) return;
     permissionsRequested.current = true;
     void (async () => {
       try { await requestCameraPermission(); } catch { /* permission prompt unavailable */ }
       try { await ImagePicker.requestMediaLibraryPermissionsAsync(); } catch { /* permission prompt unavailable */ }
-      try { await initNotificationService(); } catch { /* notification unavailable */ }
     })();
   }, []);
 
@@ -149,9 +85,10 @@ export default function RootLayout() {
         <ThemeProvider>
           <I18nProvider>
             <HostStoreProvider>
-              <NotificationWatcher />
-              <InAppNotificationBanner />
-              <RootNavigator />
+              <DecisionInboxProvider>
+                <RootNavigator />
+                <InAppNotificationBanner />
+              </DecisionInboxProvider>
             </HostStoreProvider>
           </I18nProvider>
         </ThemeProvider>
