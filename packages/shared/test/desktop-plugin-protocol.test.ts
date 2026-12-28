@@ -212,6 +212,38 @@ describe("Desktop Plugin IPC protocol", () => {
     })).toBe(true);
   });
 
+  it("validates optional preview, input and settlement fields in Plugin, Broker snapshot and contiguous delta frames", () => {
+    const target = { sessionId: "s", endpointId: "e", normalizedCwd: "/work", processGeneration: "g" };
+    const baseline = { runtimeStatus: "idle", messageCount: 2 };
+    const summary = { ...baseline, lastMessage: "x".repeat(256), lastUserMessageAt: "2026-01-01T00:00:00Z", desktopInputAt: "2026-01-01T00:00:01.000Z" };
+    const pluginFrame = (value: unknown) => ({ type: "desktop_plugin_event", event: "session_summary", summary: value });
+    const snapshot = (value: unknown) => ({
+      type: "desktop_broker_snapshot_chunk", brokerInstanceId: "b", snapshotId: "s", revision: 4, chunkIndex: 0,
+      records: [{ target, capabilities: ["prompt"], runtimeStatus: "idle", summary: value }],
+    });
+    const delta = (value: unknown) => ({
+      type: "desktop_broker_delta", brokerInstanceId: "b", baseRevision: 4, revision: 5,
+      mutation: { kind: "session_summary", target, summary: value },
+    });
+    const settled = ["succeeded", "failed", "aborted"].map((settledOutcome) => ({ ...summary, settledOutcome }));
+    for (const value of [baseline, summary, { ...baseline, reset: true }, ...settled]) {
+      expect(isDesktopPluginClientFrame(pluginFrame(value))).toBe(true);
+      expect(isDesktopBrokerToHostFrame(snapshot(value))).toBe(true);
+      expect(isDesktopBrokerToHostFrame(delta(value))).toBe(true);
+    }
+    for (const invalid of [
+      { lastMessage: "x".repeat(257) }, { lastUserMessageAt: "not a timestamp" }, { desktopInputAt: "0" }, { desktopInputAt: null },
+      { settledOutcome: null }, { settledOutcome: "unknown" }, { settledOutcome: { error: "provider error body" } },
+      { runtimeStatus: "running", settledOutcome: "aborted" },
+    ]) {
+      const value = { ...summary, ...invalid };
+      expect(isDesktopPluginClientFrame(pluginFrame(value))).toBe(false);
+      expect(isDesktopBrokerToHostFrame(snapshot(value))).toBe(false);
+      expect(isDesktopBrokerToHostFrame(delta(value))).toBe(false);
+    }
+    expect(isDesktopBrokerToHostFrame({ ...delta(summary), revision: 6 })).toBe(false);
+  });
+
   it("validates broker snapshots, deltas, and exact-target commands", () => {
     const target = {
       sessionId: "session-1",

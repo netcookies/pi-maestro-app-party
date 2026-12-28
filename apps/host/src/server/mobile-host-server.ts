@@ -43,6 +43,8 @@ const HOST_PROTOCOL_CAPABILITIES: ProtocolCapability[] = [
   "monitor_read",
   "session_filter",
   "session_list_scope",
+  "session_windows",
+  "notification_history",
   "execution_projection_read",
   "plan",
   "plan_refine",
@@ -262,10 +264,12 @@ export class MobileHostServer {
       // 协议层可丢性（packages/shared/src/protocol.ts:324-328）：只有 timeline_delta 声明「尚不存在可忽略，
       // 终态由 timeline_item 补齐」。其余事件无 server 侧重放保证，一律 required（宁断不默丢）。
       const delivery = event.type === "timeline_delta" ? "best_effort" : "required";
+      const windowed = this.controller.windowEvent(event);
+      const preview = windowed === event ? payload : JSON.stringify(windowed);
       for (const client of [...this.clients]) {
         if (event.type.endsWith("_projection_updated") && !client.capabilities.includes("execution_projection_read")) continue;
         if (event.type.startsWith("desktop_plan_") && !client.capabilities.includes("plan")) continue;
-        this.sendFrame(client, payload, delivery, event.type);
+        this.sendFrame(client, client.capabilities.includes("session_windows") ? preview : payload, delivery, event.type);
       }
     });
   }
@@ -962,6 +966,24 @@ export class MobileHostServer {
           this.sendAck(client, command, { pong: true });
           break;
         }
+        case "get_notification_history": {
+          if (!client.capabilities.includes("notification_history")) { this.sendUnavailable(client, command, "capability_mismatch"); break; }
+          this.sendAck(client, command, this.controller.notificationsSince(command.after, command.instanceId));
+          break;
+        }
+        case "read_session_window":
+        case "read_tool_body":
+        case "search_session_messages":
+        case "search_project_history": {
+          if (!client.capabilities.includes("session_windows")) { this.sendUnavailable(client, command, "capability_mismatch"); break; }
+          const reading = this.controller.reading;
+          const result = command.type === "search_project_history" ? await reading.search(command.cwd, command)
+            : command.type === "search_session_messages" ? await reading.search(command.target, command)
+            : command.type === "read_tool_body" ? await this.controller.readToolBody(command.target, command.anchor, command.offset)
+            : await reading.window(command.target, command);
+          this.sendAck(client, command, result);
+          break;
+        }
         case "load_more_history": {
           const target = this.targetForCommand(command);
           if (!target) { this.sendUnavailable(client, command, "target_unavailable"); break; }
@@ -1233,7 +1255,9 @@ export class MobileHostServer {
             break;
           }
           const wireSeq = this.controller.nextEventSequence;
-          const result = await this.controller.application.query({ kind: "session_snapshot", target }) as { ok: boolean; value?: SessionSnapshot; status?: "unknown" | "failed"; error?: { code: string; message?: string }; revision: number };
+          const result = client.capabilities.includes("session_windows")
+            ? await this.controller.windowSnapshot(target)
+            : await this.controller.application.query({ kind: "session_snapshot", target }) as { ok: boolean; value?: SessionSnapshot; status?: "unknown" | "failed"; error?: { code: string; message?: string }; revision: number };
           this.sendQueryResult(client, command, result.ok && result.value
             ? { ...result, value: { ...result.value, wireSeq } }
             : result);
@@ -1254,7 +1278,7 @@ export class MobileHostServer {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       // 必须带 in_reply_to：客户端靠它匹配 pendingCommands，空值会让命令挂满 30s 超时
-      const code = message === "session_not_found" || message === "target_unavailable" || message === "target_mismatch"
+      const code = message === "session_not_found" || message === "target_unavailable" || message === "target_mismatch" || message === "history_changed"
         ? message
         : "command_failed";
       this.sendError(client, code, message, (command as { id?: string }).id ?? "");

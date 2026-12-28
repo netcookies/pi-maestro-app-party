@@ -104,6 +104,7 @@ describe("PiSessionCatalog without an importable Pi SDK", () => {
     await expect(new PiSessionCatalog(cwd).listSessions()).resolves.toEqual([{
       path, id: "project.session-1", cwd, name: "Current name", model: "provider/model",
       messageCount: 3, firstMessage: "First prompt continued", created, modified: activity,
+      lastMessage: "SECRET".repeat(43).slice(0, 256), lastUserMessageAt: activity,
     }]);
     expect(readdir.mock.calls.map(([dir]) => dir)).toEqual([sessionDir()]);
     expect(open.mock.calls.map(([file]) => file)).toEqual([path]);
@@ -216,9 +217,12 @@ describe("PiSessionCatalog without an importable Pi SDK", () => {
     expect(simultaneous).toHaveLength(2);
     expect(first.sessions.map((session) => [session.id, session.runtimeStatus, session.presentation?.control.mode]))
       .toEqual([["b", "history", "readonly"]]);
+    expect(first.sessions[0]).toMatchObject({ lastMessage: "newest", lastUserMessageAt: "2026-01-03T00:00:00.000Z" });
+    expect(first.sessions[0]).not.toHaveProperty("desktopInputAt");
     expect(first.nextCursor).toBeDefined();
     const second = await service.list({ limit: 1, cursor: first.nextCursor });
     expect(second.sessions.map((session) => session.id)).toEqual(["a"]);
+    expect(second.sessions[0]).toMatchObject({ lastMessage: "a", lastUserMessageAt: activity });
     expect(readdir).toHaveBeenCalledOnce();
     expect(open).toHaveBeenCalledTimes(2);
   });

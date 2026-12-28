@@ -4,8 +4,10 @@ import { join, normalize } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ImageContent, Model, TextContent } from "@earendil-works/pi-ai";
+import * as piTerminal from "@earendil-works/pi-tui";
 import type { BackgroundJobSummary, DesktopPluginEvent, DesktopPluginExecutionSummary, DesktopPluginModel, DesktopPluginRuntimeStatus, DesktopPluginSessionSummary, DesktopPluginTarget, DesktopAskRequest, DesktopPlanResponse, JsonValue, MonitorTodoSummary, SessionGoalSummary, SessionLoopSummary, TeammateAgentState } from "@maestro-mobile/shared";
 import { DESKTOP_PEER_FEATURE, DESKTOP_PLAN_REFINE_FEATURE, DESKTOP_PLUGIN_MAX_EXECUTION_TODOS } from "@maestro-mobile/shared";
+import { newestPiEntries, projectPiMessage, recentPiMessages, type PiMessageSummary } from "../pi/pi-message-summary.js";
 import { registerDesktopPeerCommand } from "./desktop-peer-extension.js";
 import { DesktopPluginIpcClient } from "./desktop-plugin-ipc.js";
 import {
@@ -34,6 +36,15 @@ import {
 const DEFAULT_SOCKET_PATH = join(homedir(), ".pi", "maestro-mobile", "ipc", "desktop-plugin.sock");
 const DEFAULT_SECRET_PATH = join(homedir(), ".pi", "maestro-mobile-ipc-secret");
 const DESKTOP_PLUGIN_RECONNECT_DELAY_MS = 1_000;
+const DESKTOP_INPUT_REPORT_INTERVAL_MS = 250;
+
+function isDesktopTyping(data: string): boolean {
+  // 只接受常规文字键和回车；排除焦点、终端回复、释放键、粘贴包及 Herdr 关闭窗格的 Ctrl+D。
+  if (!data || data.length > 64 || piTerminal.isKeyRelease?.(data)) return false;
+  if (piTerminal.matchesKey(data, "enter")) return true;
+  const text = data.startsWith("\x1b") ? piTerminal.decodePrintableKey?.(data) : data;
+  return text !== undefined && /^[^\p{C}\p{Zl}\p{Zp}]$/u.test(text);
+}
 
 type PiThinkingLevel = Parameters<ExtensionAPI["setThinkingLevel"]>[0];
 
@@ -541,8 +552,16 @@ export function createDesktopPluginExtension(options: DesktopPluginExtensionOpti
     let latestThinkingLevel: string | undefined;
     let sessionFile: string | undefined;
     let latestRuntimeStatus: DesktopPluginRuntimeStatus = "idle";
+    let latestAttemptOutcome: DesktopPluginSessionSummary["settledOutcome"];
+    let settledOutcome: DesktopPluginSessionSummary["settledOutcome"];
     let activeSince: string | undefined;
     let lastActivityAt: string | undefined;
+    let messageSummary: PiMessageSummary = {};
+    let desktopInputAt: string | undefined;
+    let reportedDesktopInputAt: string | undefined;
+    let nextDesktopInputReport = 0;
+    let desktopInputTimer: ReturnType<typeof setTimeout> | undefined;
+    let unlistenDesktopInput: (() => void) | undefined;
     let messageCount = 0;
     let latestUsage: DesktopPluginSessionSummary["usage"];
     let latestContext: DesktopPluginSessionSummary["context"];
@@ -575,16 +594,34 @@ export function createDesktopPluginExtension(options: DesktopPluginExtensionOpti
       if (runtimeGenerationToken) updateDesktopPluginRuntimeRecord(runtimeGenerationToken, patch);
     };
 
-    const countStoredMessages = (ctx: ExtensionContext): number => {
-      const getEntries = (ctx.sessionManager as unknown as { getEntries?: () => unknown[] }).getEntries;
-      return typeof getEntries === "function"
-        ? getEntries.call(ctx.sessionManager).filter((entry) => Boolean(entry && typeof entry === "object" && (entry as { type?: unknown }).type === "message")).length
-        : messageCount;
+    const countStoredMessages = (entries: readonly unknown[]): number => {
+      let count = 0;
+      for (const entry of entries) if (isRecord(entry) && entry.type === "message") count++;
+      return count;
+    };
+
+    const resetDesktopInput = (): void => {
+      unlistenDesktopInput?.();
+      unlistenDesktopInput = undefined;
+      if (desktopInputTimer) clearTimeout(desktopInputTimer);
+      desktopInputTimer = undefined;
+      desktopInputAt = undefined;
+      reportedDesktopInputAt = undefined;
+      nextDesktopInputReport = 0;
     };
     const readContextUsage = (ctx: ExtensionContext): DesktopPluginSessionSummary["context"] => {
       const getContextUsage = (ctx as unknown as { getContextUsage?: () => DesktopPluginSessionSummary["context"] }).getContextUsage;
       return typeof getContextUsage === "function" ? getContextUsage.call(ctx) : undefined;
     };
+
+    const isActiveTarget = (ctx: ExtensionContext): boolean => (
+      !stopping && activeTarget !== undefined && ctx.sessionManager.getSessionId() === activeTarget.sessionId
+      && normalize(ctx.cwd) === activeTarget.normalizedCwd
+    );
+
+    const summaryForBroker = (summary: DesktopPluginSessionSummary): DesktopPluginSessionSummary => (
+      settledOutcome === undefined ? summary : { ...summary, settledOutcome }
+    );
 
     const isCurrentSession = (generation: number, sessionAdapter: DesktopPiSessionAdapter): boolean => (
       !stopping && sessionGeneration === generation && adapter === sessionAdapter
@@ -762,7 +799,7 @@ export function createDesktopPluginExtension(options: DesktopPluginExtensionOpti
           await candidate.sendSessionSummary({
             type: "desktop_plugin_event",
             event: "session_summary",
-            summary: currentSummary(),
+            summary: summaryForBroker(currentSummary()),
           }).catch(() => undefined);
           const executionSummary = currentExecutionSummary();
           if (executionSummary) {
@@ -829,6 +866,7 @@ export function createDesktopPluginExtension(options: DesktopPluginExtensionOpti
     pi.on("session_start", (_event, ctx: ExtensionContext) => {
       peerCommand.clear();
       sessionGeneration += 1;
+      resetDesktopInput();
       stopping = false;
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
@@ -981,11 +1019,15 @@ export function createDesktopPluginExtension(options: DesktopPluginExtensionOpti
       latestThinkingLevel = pi.getThinkingLevel();
       sessionFile = ctx.sessionManager.getSessionFile();
       latestRuntimeStatus = ctx.isIdle() ? "idle" : "running";
+      latestAttemptOutcome = undefined;
+      settledOutcome = undefined;
       activeSince = undefined;
-      latestUsage = usageFromSessionEntries(sessionEntriesOf(ctx));
+      const entries = sessionEntriesOf(ctx);
+      latestUsage = usageFromSessionEntries(entries);
+      messageSummary = recentPiMessages(newestPiEntries(entries));
       if (latestRuntimeStatus === "running") activeSince = new Date().toISOString();
       lastActivityAt = new Date().toISOString();
-      messageCount = countStoredMessages(ctx);
+      messageCount = countStoredMessages(entries);
       latestContext = readContextUsage(ctx);
       runtimeGenerationToken = target.processGeneration;
       beginDesktopPluginRuntimeRecord({
@@ -996,6 +1038,25 @@ export function createDesktopPluginExtension(options: DesktopPluginExtensionOpti
         generationToken: runtimeGenerationToken,
       });
       adapter = new DesktopPiSessionAdapter(api, target);
+      if (ctx.mode === "tui") {
+        // Pi 1.12 的 input.source="interactive" 也包含命令行初始 prompt，不能证明来自终端。
+        // 只观测 TUI 收到的输入，不消费、不发送按键内容。手机命令走 sendUserMessage，不经过此回调。
+        unlistenDesktopInput = ctx.ui?.onTerminalInput?.((data): undefined => {
+          if (stopping || sessionGeneration !== targetSessionGeneration || activeTarget !== target || !isDesktopTyping(data)) return;
+          const at = new Date().toISOString();
+          if (desktopInputAt === at) return;
+          desktopInputAt = at;
+          const remaining = nextDesktopInputReport - performance.now();
+          if (remaining <= 0) publishSummary(false);
+          else if (!desktopInputTimer) {
+            desktopInputTimer = setTimeout(() => {
+              desktopInputTimer = undefined;
+              if (!stopping && sessionGeneration === targetSessionGeneration && activeTarget === target) publishSummary(false);
+            }, remaining);
+            desktopInputTimer.unref?.();
+          }
+        });
+      }
       void connectDesktopPlugin();
     });
 
@@ -1144,18 +1205,26 @@ export function createDesktopPluginExtension(options: DesktopPluginExtensionOpti
       activeSince: activeSince ?? null,
       ...(lastActivityAt ? { lastActivityAt } : {}),
       messageCount,
+      ...messageSummary,
+      ...(desktopInputAt ? { desktopInputAt } : {}),
       ...(latestUsage ? { usage: latestUsage } : {}),
       ...(latestContext !== undefined ? { context: latestContext } : {}),
     });
 
-    const publishSummary = (): void => {
+    const publishSummary = (allowRuntimeFallback = true): void => {
+      if (desktopInputTimer) clearTimeout(desktopInputTimer);
+      desktopInputTimer = undefined;
+      if (desktopInputAt !== reportedDesktopInputAt) {
+        reportedDesktopInputAt = desktopInputAt;
+        nextDesktopInputReport = performance.now() + DESKTOP_INPUT_REPORT_INTERVAL_MS;
+      }
       const summary = currentSummary();
       updateRuntime({ localStatus: latestRuntimeStatus, summary });
       void client?.sendSessionSummary({
         type: "desktop_plugin_event",
         event: "session_summary",
-        summary,
-      }).catch(() => undefined);
+        summary: summaryForBroker(summary),
+      }, allowRuntimeFallback).catch(() => undefined);
     };
 
     const publishRuntimeStatus = (runtimeStatus: DesktopPluginRuntimeStatus): void => {
@@ -1167,27 +1236,49 @@ export function createDesktopPluginExtension(options: DesktopPluginExtensionOpti
       publishSummary();
     };
 
-    pi.on("agent_start", () => publishRuntimeStatus("running"));
+    pi.on("agent_start", (_event, ctx) => {
+      if (!isActiveTarget(ctx)) return;
+      latestAttemptOutcome = undefined;
+      settledOutcome = undefined;
+      publishRuntimeStatus("running");
+    });
     pi.on("message_end", (event, ctx) => {
-      const role = (event as { message?: { role?: string } }).message?.role;
-      const usage = usageProjection((event as { message?: { usage?: unknown } }).message?.usage);
+      if (!isActiveTarget(ctx)) return;
+      const { message } = event;
+      const usage = usageProjection("usage" in message ? message.usage : undefined);
       messageCount += 1;
       lastActivityAt = new Date().toISOString();
-      if (role === "assistant" && usage) {
+      const preview = projectPiMessage(message, lastActivityAt);
+      if (preview?.text) messageSummary.lastMessage = preview.text;
+      if (preview?.role === "user" && preview.at !== undefined) {
+        messageSummary.lastUserMessageAt = new Date(preview.at).toISOString();
+      }
+      if (message.role === "assistant" && usage) {
         latestUsage = addUsage(latestUsage, usage);
       }
       latestContext = readContextUsage(ctx);
       publishSummary();
     });
     pi.on("session_compact", (_event, ctx) => {
-      messageCount = countStoredMessages(ctx);
-      latestUsage = usageFromSessionEntries(sessionEntriesOf(ctx)) ?? latestUsage;
+      const entries = sessionEntriesOf(ctx);
+      messageCount = countStoredMessages(entries);
+      latestUsage = usageFromSessionEntries(entries) ?? latestUsage;
       latestContext = readContextUsage(ctx);
       lastActivityAt = new Date().toISOString();
       publishSummary();
     });
-    // agent_end 只结束单次尝试，自动重试、压缩恢复和队列续跑结束后才上报空闲。
-    pi.on("agent_settled", (_event, ctx) => {
+    // agent_end 只结束单次尝试。只保留最后一条 assistant 响应的类型，不保留错误正文。
+    pi.on("agent_end", (event, ctx) => {
+      if (!isActiveTarget(ctx)) return;
+      const stopReason = event.messages.findLast((message) => message.role === "assistant")?.stopReason;
+      latestAttemptOutcome = stopReason === "aborted" ? "aborted" : stopReason === "error" ? "failed"
+        : stopReason === "stop" || stopReason === "length" || stopReason === "toolUse" ? "succeeded" : undefined;
+    });
+    // Pi 完成自动重试、压缩恢复、队列续跑后才结算；重试等待期间取消可能没有中止响应。
+    pi.on("agent_settled", (event, ctx) => {
+      if (!isActiveTarget(ctx)) return;
+      settledOutcome = event.aborted === true ? "aborted" : latestAttemptOutcome;
+      latestAttemptOutcome = undefined;
       latestUsage = usageFromSessionEntries(sessionEntriesOf(ctx)) ?? latestUsage;
       latestContext = readContextUsage(ctx);
       publishRuntimeStatus("idle");
@@ -1209,6 +1300,7 @@ export function createDesktopPluginExtension(options: DesktopPluginExtensionOpti
         : undefined;
       stopping = true;
       sessionGeneration += 1;
+      resetDesktopInput();
       if (executionRefreshTimer) {
         clearTimeout(executionRefreshTimer);
         executionRefreshTimer = undefined;

@@ -161,6 +161,23 @@ describe("plan refine tracker sequencing", () => {
     expect(tracker.current.snapshot.status).toBe("applied");
   });
 
+  it("rejects a sibling update even with the same operation, and clears the bound target on reconnect", () => {
+    const tracker = new PlanRefineTracker();
+    const a = { sessionId: "s", endpointId: "a", normalizedCwd: "/app", processGeneration: "1" };
+    const b = { ...a, endpointId: "b" };
+    const update = { type: "plan_refine_update", sequence: 4, refineSessionId: "refine-1", planRequestId: "plan-1", operationId: 7, revision: 2, status: "running" };
+    expect(tracker.applyForTarget(a, snapshot())).toBe("applied");
+    expect(tracker.applyForTarget(b, update)).toBe("ignored");
+    expect(tracker.target).toEqual(a);
+    expect(tracker.current).toMatchObject({ snapshot: { status: "ready" } });
+    expect(tracker.applyForTarget(a, { ...update, planRequestId: "other" })).toBe("ignored");
+    expect(tracker.applyForTarget(a, update)).toBe("applied");
+    tracker.reset();
+    expect(tracker.target).toBeUndefined();
+    expect(tracker.applyForTarget(a, update)).toBe("ignored");
+    expect(tracker.current.kind).toBe("idle");
+  });
+
   it("ignores frames from a different refine session or operation", () => {
     const tracker = new PlanRefineTracker();
     tracker.apply(snapshot({ sequence: 1, highWaterSequence: 1 }));

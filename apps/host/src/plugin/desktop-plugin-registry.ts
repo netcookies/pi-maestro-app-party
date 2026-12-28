@@ -170,6 +170,8 @@ export class DesktopPluginRegistry {
     const registration = this.resolve(target);
     if (!registration) return false;
     registration.runtimeStatus = runtimeStatus;
+    // A legacy runtime-only report carries no settlement evidence for its run.
+    if (registration.summary) delete registration.summary.settledOutcome;
     registration.lastEventAt = new Date().toISOString();
     this.mutate({ kind: "runtime_status", target: { ...registration.target }, runtimeStatus });
     return true;
@@ -232,7 +234,14 @@ export class DesktopPluginRegistry {
       schemaVersion: 1,
       brokerInstanceId: this.brokerInstanceId,
       revision: this._revision,
-      registrations: this.snapshotRecords().map(({ launchNonce: _launchNonce, ...record }) => record),
+      registrations: this.snapshotRecords().map(({ launchNonce: _launchNonce, summary, ...record }) => {
+        // 会话预览与结算结果只供已认证的实时链路，不写入磁盘诊断快照。
+        if (summary) {
+          delete summary.lastMessage;
+          delete summary.settledOutcome;
+        }
+        return summary ? { ...record, summary } : record;
+      }),
     };
   }
 

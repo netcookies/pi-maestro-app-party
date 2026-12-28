@@ -8,6 +8,13 @@ import type {
   ClientCommand,
   ClientCommandPayload,
   HostSessionList,
+  HistoryMatches,
+  HistorySearch,
+  MessageAnchor,
+  NotificationHistory,
+  SessionWindow,
+  ToolBodyPage,
+  WindowQuery,
   CommandResult,
   ExecutionProjection,
   ExtensionUiResponse,
@@ -22,6 +29,13 @@ import {
   isCompatibleProtocolVersion,
   isHostFrame,
   isHostEvent,
+  isTimelineItem,
+  isSessionWindowBounds,
+  isMessageAnchor,
+  isSessionTargetIdentity,
+  sessionTargetKey,
+  isClientCommand,
+  ProtocolError,
   MOBILE_PRODUCT_VERSION,
   MOBILE_PROTOCOL_MAJOR,
   MOBILE_PROTOCOL_REVISION,
@@ -129,6 +143,20 @@ export class CommandFailedError extends Error {
     this.revision = result.revision;
     this.requestId = result.in_reply_to;
   }
+}
+
+function objectResult(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function validIndex(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isPage(value: unknown): value is SessionWindow {
+  return isSessionWindowBounds(value) && "items" in value && Array.isArray(value.items) && value.items.every((item) =>
+    isTimelineItem(item) && item.anchor !== undefined && item.anchor.generation === value.generation
+    && item.anchor.index >= value.start && item.anchor.index < value.end);
 }
 
 export class MobileClient {
@@ -315,6 +343,60 @@ export class MobileClient {
     return promise;
   }
 
+  get supportsSessionWindows(): boolean {
+    return this.hasCapability("session_windows") && (this.options.capabilities?.includes("session_windows") ?? true);
+  }
+
+  private async readingQuery(command: ClientCommand, signal?: AbortSignal): Promise<unknown> {
+    const enabled = command.type === "get_notification_history"
+      ? this.hasCapability("notification_history") && (this.options.capabilities?.includes("notification_history") ?? true)
+      : this.supportsSessionWindows;
+    if (!enabled) throw new ProtocolError("Unavailable on this Host", "capability_mismatch");
+    if (!isClientCommand(command)) throw new ProtocolError("Invalid query", "invalid_frame");
+    const generation = this.socketGeneration;
+    const response = await this.sendCommand(command, 30_000, signal);
+    if (generation !== this.socketGeneration || signal?.aborted) throw new CommandCancelledError();
+    return response;
+  }
+
+  async readSessionWindow(target: SessionTargetIdentity, query: WindowQuery, signal?: AbortSignal): Promise<SessionWindow> {
+    const page = await this.readingQuery({ ...query, type: "read_session_window", target, sessionId: target.sessionId }, signal);
+    if (!isPage(page) || page.end - page.start > query.limit || (query.anchor && query.anchor.generation !== page.generation)) {
+      throw new ProtocolError("Invalid message window", "invalid_frame");
+    }
+    return page;
+  }
+
+  async readToolBody(target: SessionTargetIdentity, anchor: MessageAnchor, offset: number, signal?: AbortSignal): Promise<ToolBodyPage> {
+    const result = await this.readingQuery({ type: "read_tool_body", sessionId: target.sessionId, target, anchor, offset }, signal);
+    if (!objectResult(result) || typeof result.text !== "string" || (result.nextOffset !== undefined && (!validIndex(result.nextOffset) || result.nextOffset <= offset))) {
+      throw new ProtocolError("Invalid tool body", "invalid_frame");
+    }
+    return { text: result.text, nextOffset: result.nextOffset };
+  }
+
+  async searchMessages(source: SessionTargetIdentity | string, search: HistorySearch, signal?: AbortSignal): Promise<HistoryMatches> {
+    const result = await this.readingQuery(typeof source === "string" ? { ...search, type: "search_project_history", cwd: source }
+      : { ...search, type: "search_session_messages", target: source, sessionId: source.sessionId }, signal);
+    if (!objectResult(result) || !Array.isArray(result.matches) || !result.matches.every((hit) => objectResult(hit)
+      && isSessionTargetIdentity(hit.target) && isMessageAnchor(hit.anchor) && typeof hit.text === "string" && typeof hit.kind === "string"
+      && (typeof source === "string" ? hit.target.normalizedCwd === source : sessionTargetKey(hit.target) === sessionTargetKey(source)))
+      || (result.nextCursor !== undefined && (typeof result.nextCursor !== "string" || !result.nextCursor || result.nextCursor === search.cursor))) {
+      throw new ProtocolError("Invalid history results", "invalid_frame");
+    }
+    return { matches: result.matches, nextCursor: result.nextCursor };
+  }
+
+  async getNotificationHistory(after: number, instanceId?: string, signal?: AbortSignal): Promise<NotificationHistory> {
+    const result = await this.readingQuery({ type: "get_notification_history", after, instanceId }, signal);
+    if (!objectResult(result) || typeof result.instanceId !== "string" || !validIndex(result.through)
+      || typeof result.hasMore !== "boolean" || typeof result.gap !== "boolean" || !Array.isArray(result.events)
+      || !result.events.every((event) => isHostEvent(event) && event.type === "notification_event")) {
+      throw new ProtocolError("Invalid notification history", "invalid_frame");
+    }
+    return { instanceId: result.instanceId, through: result.through, gap: result.gap, hasMore: result.hasMore, events: result.events };
+  }
+
   getSnapshot(sessionId: string, target: SessionTargetIdentity, options?: { signal?: AbortSignal }): Promise<SessionSnapshot> {
     return this.sendCommand({ type: "get_snapshot", sessionId, target }, 30_000, options?.signal) as Promise<SessionSnapshot>;
   }
@@ -442,7 +524,7 @@ export class MobileClient {
       // Kept during the bridge period for old Hosts; never used by the new SDK to gate ready.
       releaseVersion: this.options.releaseVersion ?? this.productVersion,
       // 客户端必须声明它实际会发起的命令族；Host 对新命令逐个做 capability 门禁，漏声明会得到 capability_mismatch。
-      capabilities: this.options.capabilities ?? ["session_control", "extension_ui", "monitor_read", "session_filter", "session_list_scope", "execution_projection_read", "plan", "plan_refine", "notification_control", "background_transport", "herdr_launch", "herdr_settings", "herdr_session_close"],
+      capabilities: this.options.capabilities ?? ["session_control", "extension_ui", "monitor_read", "session_filter", "session_list_scope", "session_windows", "notification_history", "execution_projection_read", "plan", "plan_refine", "notification_control", "background_transport", "herdr_launch", "herdr_settings", "herdr_session_close"],
       requestId: `hello-${++this.helloSeq}`,
     };
     this.sendRaw(JSON.stringify(hello));

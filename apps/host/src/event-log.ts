@@ -1,4 +1,5 @@
-import type { HostEvent } from "@maestro-mobile/shared";
+import type { HostEvent, MessageAnchor, NotificationHistory, NotificationRecord, SessionTargetIdentity, ToolBodyPage } from "@maestro-mobile/shared";
+import { HISTORY_CHANGED, sessionTargetKey } from "@maestro-mobile/shared";
 
 /** 分布式 Omit：对联合类型的每个成员分别 Omit（TS 默认 Omit 不是分布式的） */
 export type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -37,6 +38,42 @@ export class EventLog {
       }
     }
     return full;
+  }
+
+  /** 复用已有的有界事件日志，不为每个连接再缓存一份实时工具正文。 */
+  toolBody(target: SessionTargetIdentity, anchor: MessageAnchor, offset: number): ToolBodyPage {
+    const event = this.events.find(({ value }) => value.seq === anchor.index)?.value;
+    if (!event || (event.type !== "timeline_item" && event.type !== "timeline_snapshot") || !event.target
+      || sessionTargetKey(event.target) !== sessionTargetKey(target)) throw new Error(HISTORY_CHANGED);
+    const item = event.type === "timeline_item" ? event.item : event.items.find((candidate) => candidate.id === anchor.itemId);
+    if (item?.kind !== "tool" || item.id !== anchor.itemId || offset > item.text.length) throw new Error(HISTORY_CHANGED);
+    const text = item.text.slice(offset, offset + 24 * 1024);
+    const end = offset + text.length;
+    return { text, ...(end < item.text.length ? { nextOffset: end } : {}) };
+  }
+
+  notificationHistory(instanceId: string, after: number, previous?: string, limit = 50): NotificationHistory {
+    const head = this.nextSeq - 1;
+    const reset = (previous !== undefined && previous !== instanceId) || after > head;
+    const cursor = reset ? 0 : after;
+    const events: NotificationRecord[] = [];
+    let gap = reset || cursor + 1 < (this.events[0]?.value.seq ?? this.nextSeq);
+    let through = cursor;
+    let bytes = 0;
+    for (const entry of this.events) {
+      if (entry.value.seq <= cursor) continue;
+      if (entry.value.seq > through + 1) gap = true;
+      if (entry.value.type === "notification_event") {
+        if (entry.bytes > 256 * 1024) gap = true;
+        else {
+          if (events.length >= limit || bytes + entry.bytes > 256 * 1024) return { instanceId, through, gap, events, hasMore: true };
+          events.push(entry.value);
+          bytes += entry.bytes;
+        }
+      }
+      through = entry.value.seq;
+    }
+    return { instanceId, through: head, gap: gap || through !== head, events, hasMore: false };
   }
 
   eventsSince(seq: number): HostEvent[] {

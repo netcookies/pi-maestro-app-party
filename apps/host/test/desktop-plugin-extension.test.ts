@@ -1,8 +1,12 @@
 import { describe, expect, it, afterEach } from "vitest";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import type { DesktopPluginExecutionSummary, DesktopPluginResult, DesktopPluginModel, DesktopPluginRuntimeStatus, DesktopPluginTarget } from "@maestro-mobile/shared";
+import type { AgentSettledEvent } from "@earendil-works/pi-coding-agent";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { DesktopPluginExecutionSummary, DesktopPluginResult, DesktopPluginModel, DesktopPluginRuntimeStatus, DesktopPluginSessionSummary, DesktopPluginTarget, HostEvent } from "@maestro-mobile/shared";
+import { DesktopBroker, DesktopBrokerHostClient } from "../src/plugin/desktop-broker.js";
+import { DesktopBrokerHostIpc, DesktopBrokerProjectedRegistry } from "../src/plugin/desktop-broker-host-ipc.js";
 import { DesktopPluginIpcServer } from "../src/plugin/desktop-plugin-ipc.js";
 import { DesktopControlGatewayService } from "../src/control/desktop-control-gateway.js";
 import { DesktopPluginRegistry } from "../src/plugin/desktop-plugin-registry.js";
@@ -12,9 +16,10 @@ import { HostController } from "../src/host-controller.js";
 import { MaestroStateReader } from "../src/maestro-state.js";
 
 /** 最小假 Pi API/ctx：只保真 extension 实际使用的成员，避免用宽泛 mock 掩盖真实调用。 */
-function fakePi(options: { models: { provider: string; id: string; name: string }[]; availableModels?: { provider: string; id: string; name: string }[]; skills?: { name: string; description?: string }[]; goalCommand?: boolean; model?: unknown; configuredAuth?: boolean; entries?: unknown[] }) {
+function fakePi(options: { models: { provider: string; id: string; name: string }[]; availableModels?: { provider: string; id: string; name: string }[]; skills?: { name: string; description?: string }[]; goalCommand?: boolean; model?: unknown; configuredAuth?: boolean; entries?: unknown[]; mode?: "tui" | "rpc" }) {
   let sessionEntries = options.entries ?? [];
   const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
+  const terminalListeners = new Set<(data: string) => unknown>();
 
   const eventHandlers = new Map<string, ((payload: unknown) => void)[]>();
   const registeredCommands = new Map<string, { handler: (args: string, ctx: unknown) => unknown }>();
@@ -70,6 +75,11 @@ function fakePi(options: { models: { provider: string; id: string; name: string 
   };
   const ctx = {
     cwd: "/work/app",
+    mode: options.mode,
+    ui: { onTerminalInput(listener: (data: string) => unknown) {
+      terminalListeners.add(listener);
+      return () => { terminalListeners.delete(listener); };
+    } },
     sessionManager: {
       getSessionId: () => sessionId,
       getSessionFile: () => `/sessions/${sessionId}.jsonl`,
@@ -103,6 +113,8 @@ function fakePi(options: { models: { provider: string; id: string; name: string 
     emit,
     emitAsync,
     handlers,
+    terminalListeners,
+    terminalInput: (data: string) => [...terminalListeners].map((listener) => listener(data)),
     emitBus: (event: string, payload: unknown) => pi.events.emit(event, payload),
     setSessionId: (nextSessionId: string) => { sessionId = nextSessionId; },
     setSessionEntries: (entries: unknown[]) => { sessionEntries = entries; },
@@ -220,57 +232,92 @@ describe("Desktop Plugin extension (TUI side)", () => {
     expect(received.at(-1)).toEqual({ provider: "provider-b", id: "shared-id", name: "Model B", reasoning: false, vision: true });
   });
 
+  const run = (stopReasons: (AssistantMessage["stopReason"] | undefined)[], outcome: DesktopPluginSessionSummary["settledOutcome"], aborted = false) => (
+    { stopReasons, outcome, aborted }
+  );
   it.each([
-    { name: "normal completion", stopReasons: ["stop"] },
-    { name: "successful retry", stopReasons: ["error", "error", "stop"] },
-    { name: "retry exhaustion", stopReasons: ["error", "error", "error"] },
-    { name: "retry cancellation", stopReasons: ["error", "aborted"] },
-    { name: "queued continuation", stopReasons: ["stop", "stop"] },
-  ])("notifies Host only after final settlement: $name", async ({ stopReasons }) => {
+    { name: "normal completion", runs: [run(["stop"], "succeeded")] },
+    { name: "successful auto-retry", runs: [run(["error", "error", "stop"], "succeeded")] },
+    { name: "retry exhaustion", runs: [run(["error", "error", "error"], "failed")] },
+    { name: "retry backoff cancellation and later recovery", runs: [run(["error"], "aborted", true), run(["stop"], "succeeded")] },
+    { name: "aborted final response", runs: [run(["aborted"], "aborted")] },
+    { name: "abort without a response", runs: [run([undefined], "aborted", true)] },
+    { name: "queued continuation", runs: [run(["stop", "stop"], "succeeded")] },
+    { name: "no final response evidence", runs: [run([undefined], undefined)] },
+  ])("projects the final Pi outcome through Broker: $name", async ({ runs }) => {
     const dir = await mkdtemp(join(tmpdir(), "maestro-ext-settled-"));
-    const controller = new HostController({ listSessions: async () => [] }, new MaestroStateReader({ projectRoot: dir }));
-    const notifications: unknown[] = [];
-    controller.onEvent((event) => {
-      if (event.type === "notification_event" && event.kind === "agent_settled") notifications.push(event);
+    const projection = new DesktopBrokerProjectedRegistry();
+    const controller = new HostController({ listSessions: async () => [] }, new MaestroStateReader({ projectRoot: dir }), projection);
+    const events: HostEvent[] = [];
+    controller.onEvent((event) => events.push(event));
+    const socketPath = join(dir, "plugin.sock");
+    const hostSocket = join(dir, "host.sock");
+    const secret = "test-secret";
+    const broker = new DesktopBroker({ pluginSocketPath: socketPath, secret });
+    const uplink = new DesktopBrokerHostIpc({
+      socketPath: hostSocket, secret, projection,
+      onProjection: (records) => controller.applyDesktopProjection(records),
     });
-    const registry = new DesktopPluginRegistry();
-    server = new DesktopPluginIpcServer({
-      socketPath: join(dir, "plugin.sock"),
-      secret: "test-secret",
-      registry,
-      supportedEvents: ["session_summary"],
-      onConnected: (target) => {
-        controller.desktopPlugins.register(registry.resolve(target)!);
-        controller.applyDesktopProjection(registry.list());
-      },
-      onSessionSummary: () => { controller.applyDesktopProjection(registry.list()); },
-    });
-    await server.start();
+    const uplinkClient = new DesktopBrokerHostClient(broker, { socketPath: hostSocket, secret });
     const fake = fakePi({ models: [] });
-    createDesktopPluginExtension({ socketPath: join(dir, "plugin.sock"), secret: "test-secret" })(fake.pi as never);
+    fake.ctx.sessionManager.getSessionFile = () => join(dir, "session.jsonl");
+    createDesktopPluginExtension({ socketPath, secret })(fake.pi as never);
+    const privateError = "Private provider error payload";
     try {
+      await uplink.start();
+      await broker.start();
+      uplinkClient.start();
+      await waitFor(() => projection.isValid);
       fake.emit("session_start", { type: "session_start", reason: "startup" });
-      await waitFor(() => controller.desktopPlugins.list().length > 0);
-      const target = controller.desktopPlugins.list()[0].target;
-      await waitFor(() => controller.directory.resolve(target)?.runtimeStatus === "idle");
+      await waitFor(() => projection.list()[0]?.summary?.runtimeStatus === "idle");
+      const target = projection.list()[0].target;
+      let messageCount = 0;
 
-      for (const stopReason of stopReasons) {
-        fake.emit("agent_start", { type: "agent_start" });
-        await waitFor(() => controller.directory.resolve(target)?.runtimeStatus === "running");
-        const message = { role: "assistant", stopReason, content: [], ...(stopReason === "error" ? { errorMessage: "503 Service Unavailable" } : {}) };
-        fake.emit("message_end", { type: "message_end", message });
-        fake.emit("agent_end", { type: "agent_end", messages: [message] });
-        expect(getDesktopPluginRuntimeRecord()?.localStatus).toBe("running");
-        expect(notifications).toEqual([]);
+      for (const { stopReasons, outcome, aborted } of runs) {
+        events.length = 0;
+        for (const stopReason of stopReasons) {
+          fake.emit("agent_start", { type: "agent_start" });
+          await waitFor(() => controller.directory.resolve(target)?.runtimeStatus === "running");
+          expect(projection.resolve(target)?.summary).not.toHaveProperty("settledOutcome");
+          const messages = [];
+          if (stopReason !== undefined) {
+            const message = { role: "assistant", stopReason, content: [], ...(stopReason === "error" ? { errorMessage: privateError } : {}) };
+            messages.push(message);
+            fake.emit("message_end", { type: "message_end", message });
+            messageCount += 1;
+            await waitFor(() => controller.directory.resolve(target)?.messageCount === messageCount);
+          }
+          fake.emit("agent_end", { type: "agent_end", messages });
+          expect(getDesktopPluginRuntimeRecord()?.localStatus).toBe("running");
+          expect(events.filter((event) => event.type === "notification_event" || event.type === "session_error")).toEqual([]);
+        }
+
+        const settled = { type: "agent_settled", aborted } satisfies AgentSettledEvent;
+        fake.emit(settled.type, settled);
+        await waitFor(() => controller.directory.resolve(target)?.runtimeStatus === "idle");
+        const summary = projection.resolve(target)?.summary;
+        expect(summary?.settledOutcome).toBe(outcome);
+        const notifications = events.filter((event) => event.type === "notification_event");
+        expect(notifications).toEqual(outcome === "aborted" ? [] : [expect.objectContaining({
+          kind: outcome === "failed" ? "session_error" : "agent_settled", sessionId: target.sessionId, target,
+        })]);
+        expect(events.filter((event) => event.type === "session_error")).toEqual(outcome !== "failed" ? [] : [expect.objectContaining({
+          sessionId: target.sessionId, target, error: { code: "model_error", source: "model", message: "桌面会话本轮执行失败" },
+        })]);
+        expect(getDesktopPluginRuntimeRecord()?.summary?.activeSince).toBeNull();
+        expect(getDesktopPluginRuntimeRecord()?.summary).not.toHaveProperty("settledOutcome");
+        expect(broker.registry.diagnosticSnapshot().registrations[0]?.summary).not.toHaveProperty("settledOutcome");
+        expect(controller.getDesktopCurrentStatus(target).targets[0]?.summary).not.toHaveProperty("settledOutcome");
+        expect(JSON.stringify(events)).not.toContain("settledOutcome");
+        expect(JSON.stringify([summary, events])).not.toContain(privateError);
       }
-
-      fake.emit("agent_settled", { type: "agent_settled" });
-      await waitFor(() => controller.directory.resolve(target)?.runtimeStatus === "idle");
-      expect(notifications).toEqual([expect.objectContaining({ kind: "agent_settled", sessionId: target.sessionId, target })]);
-      expect(getDesktopPluginRuntimeRecord()?.summary?.activeSince).toBeNull();
     } finally {
       await fake.emitAsync("session_shutdown", { type: "session_shutdown" });
+      uplinkClient.close();
+      await uplink.close();
+      await broker.close();
       await controller.dispose();
+      await rm(dir, { recursive: true, force: true });
     }
   });
 
@@ -715,6 +762,116 @@ describe("Desktop Plugin extension (TUI side)", () => {
       totalTokens: 465,
       cost: 1,
     });
+  });
+
+  it("reports only actual TUI input through UDS without inheriting it on a session switch", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "maestro-ext-input-"));
+    const socketPath = join(dir, "plugin.sock");
+    const registry = new DesktopPluginRegistry({ filePath: join(dir, "diagnostic.json") });
+    const received: string[] = [];
+    server = new DesktopPluginIpcServer({
+      socketPath, secret: "test-secret", registry, supportedEvents: ["session_summary"],
+      onSessionSummary: (_target, event) => { if (event.summary.desktopInputAt) received.push(event.summary.desktopInputAt); },
+    });
+    await server.start();
+    const at = "2026-01-01T00:00:00.000Z";
+    const fake = fakePi({ mode: "tui", models: [], entries: [
+      { type: "message", timestamp: at, message: { role: "user", content: "previous prompt" } },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "previous answer" }] } },
+      { type: "message", message: { role: "toolResult", content: "never a preview" } },
+    ] });
+    createDesktopPluginExtension({ socketPath, secret: "test-secret" })(fake.pi as never);
+    try {
+      fake.emit("session_start", { type: "session_start", reason: "startup" });
+      await waitFor(() => registry.list()[0]?.summary?.lastMessage === "previous answer");
+      const target = registry.list()[0]!.target;
+      const summary = () => registry.resolve(target)?.summary;
+      expect(summary()).toMatchObject({ lastMessage: "previous answer", lastUserMessageAt: at });
+      expect(summary()).not.toHaveProperty("desktopInputAt");
+      expect(registry.diagnosticSnapshot().registrations[0]?.summary).not.toHaveProperty("lastMessage");
+
+      const gateway = new DesktopControlGatewayService(registry);
+      await expect(gateway.execute({ requestId: "phone", target, kind: "prompt", message: "sent by phone" })).resolves.toMatchObject({ status: "accepted" });
+      expect(fake.sent.at(-1)?.content).toBe("sent by phone");
+      for (const source of ["extension", "interactive", "rpc"]) fake.emit("input", { type: "input", source, text: "not terminal input" });
+      fake.emit("agent_start", { type: "agent_start" });
+      const sentAt = Date.parse("2026-01-02T00:00:00.000Z");
+      fake.emit("message_end", { type: "message_end", message: { role: "user", timestamp: sentAt, content: "sent by phone" } });
+      await waitFor(() => summary()?.lastMessage === "sent by phone");
+      expect(summary()).toMatchObject({ lastUserMessageAt: new Date(sentAt).toISOString() });
+      for (const control of ["\x04", "\x1b[I", "\x1b[6;12;8t", "\x1b[97;1:3u", "\x1b[200~pasted\x1b[201~"]) {
+        expect(fake.terminalInput(control)).toEqual([undefined]);
+      }
+      expect(getDesktopPluginRuntimeRecord()?.summary).not.toHaveProperty("desktopInputAt");
+      expect(received).toEqual([]);
+
+      const previousActivity = summary()?.lastActivityAt;
+      const before = Date.now();
+      expect(fake.terminalInput("\x1b[97;1u")).toEqual([undefined]);
+      await waitFor(() => received.length === 1);
+      const inputAt = received[0]!;
+      expect(Date.parse(inputAt)).toBeGreaterThanOrEqual(before);
+      expect(summary()).toMatchObject({ desktopInputAt: inputAt, lastActivityAt: previousActivity, lastMessage: "sent by phone" });
+
+      fake.terminalInput("中");
+      const text = "👋".repeat(200);
+      fake.emit("message_end", { type: "message_end", message: { role: "assistant", content: [{ type: "thinking", thinking: "private" }, { type: "text", text }] } });
+      await waitFor(() => summary()?.lastMessage === text.slice(0, 256));
+      expect(summary()).toMatchObject({ lastUserMessageAt: new Date(sentAt).toISOString() });
+      expect(Date.parse(summary()?.desktopInputAt ?? "")).toBeGreaterThanOrEqual(Date.parse(inputAt));
+      const lastInput = summary()?.desktopInputAt;
+      fake.emit("agent_settled", { type: "agent_settled" });
+      await waitFor(() => summary()?.runtimeStatus === "idle");
+      expect(summary()?.desktopInputAt).toBe(lastInput);
+
+      const staleListener = [...fake.terminalListeners][0]!;
+      fake.terminalInput("x");
+      fake.setSessionEntries([]);
+      fake.emit("session_start", { type: "session_start", reason: "switch" });
+      staleListener("x");
+      await waitFor(() => registry.list().some((row) => row.target.processGeneration !== target.processGeneration && row.summary !== undefined));
+      const next = registry.list().find((row) => row.target.processGeneration !== target.processGeneration);
+      expect(next?.target.sessionId).toBe(target.sessionId);
+      expect(next?.summary).not.toHaveProperty("desktopInputAt");
+      expect(next?.summary).not.toHaveProperty("lastMessage");
+      expect(next?.summary).not.toHaveProperty("lastUserMessageAt");
+      expect(fake.terminalListeners.size).toBe(1);
+    } finally {
+      await fake.emitAsync("session_shutdown", { type: "session_shutdown" });
+      expect(fake.terminalListeners.size).toBe(0);
+      await server.close();
+      server = undefined;
+      await registry.closeStore();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not synthesize a legacy runtime event for terminal typing", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "maestro-ext-legacy-input-"));
+    const socketPath = join(dir, "plugin.sock");
+    const registry = new DesktopPluginRegistry();
+    const statuses: DesktopPluginRuntimeStatus[] = [];
+    server = new DesktopPluginIpcServer({
+      socketPath, secret: "test-secret", registry, supportedEvents: ["runtime_status"],
+      onRuntimeStatus: (_target, event) => { statuses.push(event.runtimeStatus); },
+    });
+    await server.start();
+    const fake = fakePi({ mode: "tui", models: [] });
+    createDesktopPluginExtension({ socketPath, secret: "test-secret" })(fake.pi as never);
+    try {
+      fake.emit("session_start", { type: "session_start", reason: "startup" });
+      await waitFor(() => statuses.length === 1);
+      fake.terminalInput("x");
+      fake.emit("agent_start", { type: "agent_start" });
+      await waitFor(() => statuses.includes("running"));
+      expect(statuses).toEqual(["idle", "running"]);
+      expect(registry.list()[0]?.summary).toBeUndefined();
+    } finally {
+      await fake.emitAsync("session_shutdown", { type: "session_shutdown" });
+      await server.close();
+      server = undefined;
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("reconnects and re-reports current model, thinking level, and execution summary after the socket drops", async () => {

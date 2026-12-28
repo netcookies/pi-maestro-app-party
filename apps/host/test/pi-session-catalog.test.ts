@@ -1,18 +1,41 @@
-import { resolve } from "node:path";
+import { appendFile, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { list, create, open, continueRecent } = vi.hoisted(() => ({
+const { list, create, open, continueRecent, openPreview, previewReads } = vi.hoisted(() => ({
   list: vi.fn(),
   create: vi.fn(),
   open: vi.fn(),
   continueRecent: vi.fn(),
+  openPreview: vi.fn(),
+  previewReads: [] as Array<{ mock: { calls: unknown[][] } }>,
 }));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, open: openPreview.mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+    const file = await fs.open(...args);
+    previewReads.push(vi.spyOn(file, "read"));
+    return file;
+  }) };
+});
 
 vi.mock("@earendil-works/pi-coding-agent", () => ({
   SessionManager: { list, create, open, continueRecent },
 }));
 
 import { PiSessionCatalog } from "../src/pi/pi-sdk-runtime.js";
+import { SessionDirectory } from "../src/control/SessionDirectory.js";
+import { SessionQueryService } from "../src/application/session-query-service.js";
+
+const created = "2026-01-01T00:00:00.000Z";
+const recent = "2026-01-03T00:00:00.000Z";
+const jsonl = (...entries: object[]) => entries.map((entry) => JSON.stringify(entry) + "\n").join("");
+const header = (id: string, cwd: string) => ({ type: "session", version: 3, id, cwd, timestamp: created });
+const message = (role: string, content: unknown, timestamp = created, extra = {}) => ({
+  type: "message", timestamp, message: { role, content, ...extra },
+});
 
 describe("PiSessionCatalog", () => {
   beforeEach(() => {
@@ -22,6 +45,8 @@ describe("PiSessionCatalog", () => {
     open.mockReset();
     continueRecent.mockReset();
     list.mockResolvedValue([]);
+    openPreview.mockClear();
+    previewReads.length = 0;
   });
 
   afterEach(() => {
@@ -143,6 +168,54 @@ describe("PiSessionCatalog", () => {
     const text = "x".repeat(100_000);
     list.mockResolvedValueOnce([{ id: "long", cwd, firstMessage: text, allMessagesText: text, messages: [text] }]);
     await expect(catalog.listSessions()).resolves.toEqual([{ id: "long", cwd, firstMessage: text.slice(0, 256) }]);
+  });
+
+  it("only enriches the selected SDK page, with bounded reads and independent message and user activity", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const root = await realpath(await mkdtemp(join(tmpdir(), "pi-sdk-previews-")));
+    const cwd = join(root, "project");
+    const dir = join(root, "agent", "sessions", "project");
+    try {
+      await mkdir(dir, { recursive: true });
+      const path = join(dir, "new.jsonl");
+      const older = join(dir, "old.jsonl");
+      await writeFile(path, jsonl(
+        header("new", cwd), message("toolResult", "old tool body".repeat(90_000)),
+        message("assistant", [{ type: "thinking", thinking: "private" }, { type: "text", text: "  Result  \n" }, { type: "text", text: "here" }]),
+        message("user", [{ type: "image", data: "image-body" }], recent),
+        message("assistant", "provider diagnostic", recent, { stopReason: "error" }),
+        message("toolResult", "tool output is not a preview".repeat(1400), recent),
+      ) + "{partial");
+      await writeFile(older, jsonl(header("old", cwd), message("user", "earlier text")));
+      list.mockResolvedValue([
+        { id: "new", path, cwd, modified: new Date(recent), firstMessage: "First", allMessagesText: "unstructured text" },
+        { id: "old", path: older, cwd, modified: new Date(created) },
+      ]);
+      const catalog = new PiSessionCatalog(cwd);
+      const service = new SessionQueryService(catalog, new SessionDirectory());
+      const [first, simultaneous] = await Promise.all([service.list({ limit: 1 }), service.list({ limit: 1 })]);
+      expect(first.sessions[0]).toMatchObject({ id: "new", lastMessage: "Result here", lastUserMessageAt: recent });
+      expect(first.sessions[0]).not.toHaveProperty("desktopInputAt");
+      expect(simultaneous.sessions).toEqual(first.sessions);
+      expect(openPreview.mock.calls.map(([file]) => file)).toEqual([path]);
+      const reads = previewReads.flatMap((read) => read.mock.calls);
+      expect(reads.length).toBeGreaterThan(2);
+      expect(reads.reduce((bytes, [, , size]) => bytes + Number(size), 0)).toBeLessThan(128 * 1024);
+      const second = await service.list({ limit: 1, cursor: first.nextCursor });
+      expect(second.sessions[0]).toMatchObject({ id: "old", lastMessage: "earlier text", lastUserMessageAt: created });
+      await service.list({ limit: 1 });
+      expect(openPreview.mock.calls.map(([file]) => file)).toEqual([path, older]);
+      expect(list).toHaveBeenCalledOnce();
+      expect(open).not.toHaveBeenCalled();
+
+      await appendFile(older, jsonl(message("assistant", "newer answer", recent)));
+      expect((await service.list({ limit: 1, cursor: first.nextCursor })).sessions[0]?.lastMessage).toBe("newer answer");
+      expect(openPreview.mock.calls.map(([file]) => file)).toEqual([path, older, older]);
+      await writeFile(older, jsonl(header("old", join(root, "another-project")), message("user", "must not leak")));
+      expect((await service.list({ limit: 1, cursor: first.nextCursor })).sessions[0]).not.toHaveProperty("lastMessage");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("does not forward the SDK's concatenated transcript to the list consumer", async () => {

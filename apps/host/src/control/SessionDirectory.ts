@@ -1,12 +1,12 @@
 import { normalize } from "node:path";
-import type { SessionContextUsage, SessionPresentation, SessionRuntimeStatus, SessionSummaryPatch, SessionTargetIdentity, SessionUsageTotals } from "@maestro-mobile/shared";
+import type { SessionPresentation, SessionSummaryPatch, SessionTargetIdentity } from "@maestro-mobile/shared";
 import type { DesktopPluginCapability, DesktopPluginModel, DesktopPluginRuntimeStatus, DesktopPluginTarget } from "@maestro-mobile/shared";
 
 export type { SessionTargetIdentity } from "@maestro-mobile/shared";
 
 export type SessionControlCapability = "prompt" | "steer" | "follow_up" | "abort" | "set_model" | "set_thinking" | "goal_control" | "ask" | "plan";
 
-export interface SessionDirectoryTarget {
+export interface SessionDirectoryTarget extends Omit<SessionSummaryPatch, "activeSince" | "reset"> {
   identity: SessionTargetIdentity;
   kind: "desktop" | "history";
   capabilities: readonly SessionControlCapability[];
@@ -15,12 +15,7 @@ export interface SessionDirectoryTarget {
   model?: DesktopPluginModel;
   thinkingLevel?: string;
   presentation?: SessionPresentation;
-  runtimeStatus?: SessionRuntimeStatus;
   activeSince?: string;
-  lastActivityAt?: string;
-  messageCount?: number;
-  usage?: SessionUsageTotals;
-  context?: SessionContextUsage | null;
   summaryRevision?: number;
 }
 
@@ -36,6 +31,18 @@ function keyOf(identity: SessionTargetIdentity): string {
 
 function sameValue(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
+}
+
+const LEGACY_RESETTABLE_FIELDS = ["activeSince", "lastActivityAt", "messageCount", "usage", "context"] as const;
+const PREVIEW_FIELDS = ["lastMessage", "lastUserMessageAt", "desktopInputAt"] as const;
+const RESETTABLE_FIELDS = [...LEGACY_RESETTABLE_FIELDS, ...PREVIEW_FIELDS] as const;
+const LEGACY_SUMMARY_FIELDS = ["runtimeStatus", ...LEGACY_RESETTABLE_FIELDS] as const;
+const SUMMARY_FIELDS = ["runtimeStatus", ...RESETTABLE_FIELDS] as const;
+
+type SummaryField = typeof SUMMARY_FIELDS[number];
+
+function dropSummaryFields(target: SessionDirectoryTarget): void {
+  for (const field of RESETTABLE_FIELDS) delete target[field];
 }
 
 function presentationForTarget(
@@ -106,14 +113,15 @@ export class SessionDirectory {
     return identity;
   }
 
-  registerHistoryTarget(identity: SessionTargetIdentity, sessionFile: string): SessionTargetIdentity {
+  registerHistoryTarget(identity: SessionTargetIdentity, sessionFile: string, messageCount?: number): SessionTargetIdentity {
     const existing = this.historyTargets.get(keyOf(identity));
-    if (existing?.sessionFile === sessionFile) return identity;
+    if (existing?.sessionFile === sessionFile && (messageCount === undefined || existing.messageCount === messageCount)) return identity;
     this.register({
       identity: { ...identity, normalizedCwd: normalize(identity.normalizedCwd) },
       kind: "history",
       capabilities: [],
       sessionFile,
+      messageCount,
       runtimeStatus: "history",
       presentation: presentationForTarget("history", [], this._revision + 1),
     });
@@ -154,11 +162,7 @@ export class SessionDirectory {
     const target = this.resolve(identity);
     if (!target || target.kind !== "desktop") return false;
     const next = { ...target, runtimeStatus };
-    delete next.activeSince;
-    delete next.lastActivityAt;
-    delete next.messageCount;
-    delete next.usage;
-    delete next.context;
+    dropSummaryFields(next);
     delete next.summaryRevision;
     this.register(next);
     return true;
@@ -172,34 +176,34 @@ export class SessionDirectory {
     const target = this.resolve(identity);
     if (!target || target.kind !== "desktop") return undefined;
     const changed: SessionSummaryPatch = {};
-    if (patch.reset && (target.messageCount !== undefined || target.usage !== undefined || target.context !== undefined
-      || target.activeSince !== undefined || target.lastActivityAt !== undefined || patch.runtimeStatus !== target.runtimeStatus)) changed.reset = true;
-    if (patch.runtimeStatus !== undefined && patch.runtimeStatus !== target.runtimeStatus) changed.runtimeStatus = patch.runtimeStatus;
-    if (patch.activeSince !== undefined && patch.activeSince !== (target.activeSince ?? null)) changed.activeSince = patch.activeSince;
-    if (patch.lastActivityAt !== undefined && patch.lastActivityAt !== target.lastActivityAt) changed.lastActivityAt = patch.lastActivityAt;
-    if (patch.messageCount !== undefined && patch.messageCount !== target.messageCount) changed.messageCount = patch.messageCount;
-    if (patch.usage !== undefined && !sameValue(patch.usage, target.usage)) changed.usage = patch.usage;
-    if (patch.context !== undefined && !sameValue(patch.context, target.context)) changed.context = patch.context;
-    if (Object.keys(changed).length === 0) return undefined;
-
-    this._revision += 1;
-    const next: SessionDirectoryTarget = { ...target, summaryRevision: this._revision };
-    if (changed.runtimeStatus !== undefined) next.runtimeStatus = changed.runtimeStatus;
-    if (changed.lastActivityAt !== undefined) next.lastActivityAt = changed.lastActivityAt;
-    if (changed.messageCount !== undefined) next.messageCount = changed.messageCount;
-    if (changed.usage !== undefined) next.usage = changed.usage;
-    if (changed.context !== undefined) next.context = changed.context;
-    if (changed.reset) {
-      delete next.activeSince;
-      delete next.lastActivityAt;
-      delete next.messageCount;
-      delete next.usage;
-      delete next.context;
+    const next = { ...target };
+    // reset 先清除旧值，再应用本次明确提供的字段，与移动端合并规则一致。
+    if (patch.reset) dropSummaryFields(next);
+    const mergeField = <K extends Exclude<SummaryField, "activeSince">>(field: K): void => {
+      const value = patch[field];
+      if (value === undefined || sameValue(value, next[field])) return;
+      const projected = { [field]: value };
+      Object.assign(next, projected);
+      Object.assign(changed, projected);
+    };
+    for (const field of SUMMARY_FIELDS) {
+      if (field !== "activeSince") mergeField(field);
     }
-    if (changed.activeSince === null) delete next.activeSince;
-    else if (changed.activeSince !== undefined) next.activeSince = changed.activeSince;
+    if (patch.activeSince !== undefined && patch.activeSince !== (next.activeSince ?? null)) {
+      changed.activeSince = patch.activeSince;
+      if (patch.activeSince === null) delete next.activeSince;
+      else next.activeSince = patch.activeSince;
+    }
+    if (SUMMARY_FIELDS.every((field) => sameValue(target[field], next[field]))) return undefined;
+    if (patch.reset) changed.reset = true;
+    else if (!LEGACY_SUMMARY_FIELDS.some((field) => changed[field] !== undefined)) {
+      // 老端要求 patch 至少有一个认识的字段。中性标记保留 seq，不伪造旧字段变化。
+      changed.reset = false;
+    }
+
+    next.summaryRevision = ++this._revision;
     this.targets.set(keyOf(next.identity), next);
-    return { target: next, patch: changed, revision: this._revision };
+    return { target: next, patch: changed, revision: next.summaryRevision };
   }
 
   register(target: SessionDirectoryTarget): void {

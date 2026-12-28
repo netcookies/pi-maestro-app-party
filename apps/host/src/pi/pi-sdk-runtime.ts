@@ -5,7 +5,8 @@ import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { SessionInfo } from "@earendil-works/pi-coding-agent";
 import type { SessionCatalog } from "../types.js";
-import { boundedText, cacheSessionProject, comparisonKey, PiSessionHistoryReader } from "./pi-session-history.js";
+import { boundedPreviewText as boundedText, type PiMessageSummary } from "./pi-message-summary.js";
+import { cacheSessionProject, comparisonKey, PiSessionHistoryReader, SdkHistoryPreviewReader, type HistoryPreviewTarget } from "./pi-session-history.js";
 
 const PI_SDK_PACKAGE = "@earendil-works/pi-coding-agent";
 const SDK_SUMMARY_TTL_MS = 4_000;
@@ -178,7 +179,11 @@ interface SdkEnvironment {
   flights: Map<string, Promise<SdkSummary[]>>;
 }
 
-async function readSdkSummaries(sdk: PiSdkRuntime, requestedCwd: string): Promise<SdkSummary[]> {
+async function readSdkSummaries(
+  sdk: PiSdkRuntime,
+  requestedCwd: string,
+  previewTargets: WeakMap<object, HistoryPreviewTarget>,
+): Promise<SdkSummary[]> {
   const project = resolve(requestedCwd);
   const projectKey = comparisonKey(project);
   const summaries: SdkSummary[] = [];
@@ -187,22 +192,38 @@ async function readSdkSummaries(sdk: PiSdkRuntime, requestedCwd: string): Promis
     const { cwd, id, path, created, modified, messageCount, name, firstMessage, parentSessionPath } = record;
     if (typeof cwd !== "string" || !isAbsolute(cwd) || cwd.includes("\0") || comparisonKey(resolve(cwd)) !== projectKey) continue;
     // 只投影列表字段，不让全文或超长首条消息随摘要留在内存中。
-    summaries.push(Object.freeze({
+    const summary = Object.freeze({
       id, cwd: project, path, created, modified, messageCount, parentSessionPath,
       name: name && boundedText(name), firstMessage: firstMessage && boundedText(firstMessage),
-    }));
+    });
+    // 只接收本 catalog 产生的记录，不直接拿请求方提供的路径读文件。
+    if (typeof path === "string" && isAbsolute(path) && !path.includes("\0") && typeof id === "string" && id) {
+      previewTargets.set(summary, { path, sessionId: id, normalizedCwd: project });
+    }
+    summaries.push(summary);
   }
   // 各页共用只读摘要，命中后不再复制全部记录。
   Object.freeze(summaries);
   return summaries;
 }
 
-/** 仅枚举既有历史。不得创建 AgentSession；只有 SDK 无法导入时才使用 Node 文件 reader。 */
+/** 仅枚举既有历史，不创建 AgentSession；无 SDK 时才由 Node 枚举项目。 */
 export class PiSessionCatalog implements SessionCatalog {
   private readonly history = new PiSessionHistoryReader();
+  private readonly sdkPreviews = new SdkHistoryPreviewReader();
+  private readonly sdkPreviewTargets = new WeakMap<object, HistoryPreviewTarget>();
   private sdk?: SdkEnvironment;
 
   constructor(public readonly projectRoot = process.cwd()) {}
+
+  readHistoryPreviews(records: readonly unknown[]): Promise<ReadonlyMap<unknown, PiMessageSummary>> {
+    const targets = records.flatMap((record) => {
+      const exact = record && typeof record === "object" ? this.sdkPreviewTargets.get(record) : undefined;
+      return exact ? [[record, exact] as const] : [];
+    });
+    // Bolt 已在原摘要读取时顺手补齐，不对同一个文件再读一次。
+    return this.sdkPreviews.read(targets);
+  }
 
   async listSessions(cwd?: string): Promise<unknown[]> {
     const paths = sdkPaths();
@@ -230,7 +251,7 @@ export class PiSessionCatalog implements SessionCatalog {
     if (pending) return pending;
 
     // 仅成功时从完成时间起短暂复用。错误原样抛出，下一次请求可立即重试 SDK。
-    const refresh = readSdkSummaries(sdk, requestedCwd).then((summaries) => {
+    const refresh = readSdkSummaries(sdk, requestedCwd, this.sdkPreviewTargets).then((summaries) => {
       cacheSessionProject(snapshots, projectKey, {
         summaries, expiresAt: Date.now() + SDK_SUMMARY_TTL_MS,
       }, (entry) => entry.summaries.length);

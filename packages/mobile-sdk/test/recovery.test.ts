@@ -241,6 +241,26 @@ describe("Mobile recovery coordinator", () => {
     recovery.dispose(); client.dispose();
   });
 
+  it("uses the client's negotiated window boundary even when the first page is byte limited", async () => {
+    const socket = new FakeSocket();
+    const client = createMobileClient({ url: "ws://host/ws", wsFactory: () => socket });
+    client.connect(); socket.open();
+    socket.receive({ type: "protocol_ready", protocolVersion: 2, hostVersion: "1", capabilities: ["session_windows"], revision: 1 });
+    const recovery = createMobileRecovery(client);
+    const active = recovery.recoverSession(target);
+    respondSnapshot(socket, { ...snapshot(0, 1), window: { start: 99, end: 100, totalEntries: 100, generation: "file" } });
+    await active;
+    for (const start of [99, 98]) {
+      const request = recovery.loadMoreHistory(target, 100);
+      const command = JSON.parse(socket.sent.at(-1)!);
+      expect(command).toMatchObject({ type: "read_session_window", direction: "before", anchor: { index: start, generation: "file" }, target });
+      socket.receive({ type: "command_result", in_reply_to: command.id, ok: true, status: "observed", revision: 1,
+        result: { start: start - 1, end: start, totalEntries: 100, generation: "file", items: [] } });
+      await expect(request).resolves.toMatchObject({ totalEntries: 100, hasMore: true });
+    }
+    recovery.dispose(); client.dispose();
+  });
+
   it("rebases changed history using an exact snapshot, not an old-page prepend", async () => {
     const socket = new FakeSocket();
     const client = connectedClient(socket);

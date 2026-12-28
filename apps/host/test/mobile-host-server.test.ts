@@ -445,6 +445,40 @@ describe("MobileHostServer", () => {
     ws.close();
   });
 
+  it("serves indexed windows, tool chunks and notification catch-up to a negotiated SDK", async () => {
+    const client = createMobileClient({ url: ctx.url.replace(/^http:/, "ws:") + "/ws", wsFactory: createSdkSocket });
+    const file = join(ctx.tmpDir, "events.jsonl");
+    const target = { sessionId: "s", endpointId: "live", normalizedCwd: ctx.tmpDir, processGeneration: "g" };
+    const rows = Array.from({ length: 120 }, (_, index) => ({ type: "message", message: { role: "user", content: `Question ${index}` } }));
+    const tool = { type: "message", message: { role: "toolResult", toolCallId: "one", content: "large".repeat(8_000) } };
+    await writeFile(file, [...rows, tool].map((row) => JSON.stringify(row)).join("\n") + "\n");
+    ctx.controller.directory.registerDesktopTarget(target, ["prompt", "ask-user-question"], { sessionFile: file });
+    const ready = new Promise<void>((resolve) => client.onConnectionState((state) => { if (state === "connected") resolve(); }));
+    client.connect();
+    try {
+      await ready;
+      const snapshot = await client.getSnapshot(target.sessionId, target);
+      expect(snapshot.window).toMatchObject({ start: 41, end: 121, totalEntries: 121 });
+      const item = snapshot.timeline.at(-1)!;
+      expect(item.bodyTruncated).toBe(true);
+      const chunk = await client.readToolBody(target, item.anchor!, 0);
+      expect(chunk.text.length).toBeLessThan(40_000);
+      expect(chunk.text + (await client.readToolBody(target, item.anchor!, chunk.nextOffset!)).text).toBe(tool.message.content);
+      const { matches } = await client.searchMessages(target, { keyword: "Question 17" });
+      expect(matches[0]?.anchor.index).toBe(17);
+      const around = await client.readSessionWindow(target, { direction: "around", anchor: matches[0]!.anchor, limit: 5 });
+      expect(around.items[2]?.text).toBe("Question 17");
+      await expect(client.readSessionWindow({ ...target, processGeneration: "old" }, { direction: "latest", limit: 5 })).rejects.toMatchObject({ code: "target_unavailable" });
+      const history = await client.getNotificationHistory(0);
+      ctx.controller.onDesktopAskRequest(target, { type: "desktop_ask_request", requestId: "q", toolCallId: "q", questions: [] });
+      const recent = await client.getNotificationHistory(history.through, history.instanceId);
+      expect(recent.events).toMatchObject([{ target, kind: "ask_pending", requestId: expect.any(String), priority: "high" }]);
+      expect((await client.getNotificationHistory(recent.through, recent.instanceId)).events).toEqual([]);
+    } finally {
+      client.dispose();
+    }
+  });
+
   it("completes a real SDK-to-Host handshake and command round trip", async () => {
     const client = createMobileClient({
       url: ctx.url.replace(/^http:/, "ws:") + "/ws",

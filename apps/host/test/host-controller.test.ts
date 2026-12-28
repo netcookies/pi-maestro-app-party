@@ -1,7 +1,7 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { HostController } from "../src/host-controller.js";
 import { MaestroStateReader } from "../src/maestro-state.js";
-import type { DesktopPlanRequest, DesktopPlanResponse, HostEvent } from "@maestro-mobile/shared";
+import type { DesktopPlanRequest, DesktopPlanResponse, DesktopPluginSessionSummary, HostEvent } from "@maestro-mobile/shared";
 import type { DesktopPluginTransport } from "../src/plugin/desktop-plugin-registry.js";
 import { mkdir, rm, writeFile, appendFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -28,7 +28,7 @@ describe("HostController", () => {
   let tmpDir: string;
   let controller: HostController;
   let reader: MaestroStateReader;
-  let events: unknown[];
+  let events: HostEvent[];
 
   beforeEach(async () => {
     tmpDir = join(tmpdir(), `maestro-host-test-${randomUUID()}`);
@@ -122,6 +122,39 @@ describe("HostController", () => {
     expect(events.filter((event) => (event as { type?: string; kind?: string }).type === "notification_event" && (event as { kind?: string }).kind === "agent_settled")).toHaveLength(1);
     await expect(controller.directory.resolve(exact)?.runtimeStatus).toBe("idle");
   });
+
+  it("classifies settlement per exact generation and deduplicates only replays of the same transition", () => {
+    const exact = target("same-session", "endpoint-a", "generation-a");
+    const sibling = { ...exact, processGeneration: "generation-b" };
+    const record = (value: typeof exact, summary: DesktopPluginSessionSummary) => ({
+      target: value, capabilities: ["prompt"] as const, runtimeStatus: summary.runtimeStatus, transport: transport(), summary,
+    });
+    const first = record(exact, { runtimeStatus: "idle", settledOutcome: "aborted" });
+    const failed = record(sibling, { runtimeStatus: "idle", settledOutcome: "failed", desktopInputAt: "2026-01-01T00:00:00.000Z" });
+    controller.desktopPlugins.register(first);
+    controller.desktopPlugins.register(failed);
+    controller.applyDesktopProjection([first, failed]);
+    expect(controller.notificationsSince(0).events).toEqual([]); // no retroactive notification on initial snapshot
+
+    const running = [record(exact, { runtimeStatus: "running" }), record(sibling, { runtimeStatus: "running" })];
+    controller.applyDesktopProjection(running);
+    controller.applyDesktopProjection([first, failed]);
+    controller.applyDesktopProjection([first, failed]);
+    expect(events.filter((event) => event.type === "session_error")).toEqual([expect.objectContaining({ target: sibling })]);
+    expect(controller.notificationsSince(0).events).toEqual([expect.objectContaining({
+      kind: "session_error", target: sibling, desktopInputAt: failed.summary.desktopInputAt,
+    })]);
+
+    controller.applyDesktopProjection(running);
+    controller.applyDesktopProjection([record(exact, { runtimeStatus: "idle", settledOutcome: "succeeded" }), failed]);
+    const history = controller.notificationsSince(0).events;
+    expect(history.map(({ kind, target }) => ({ kind, target }))).toEqual([
+      { kind: "session_error", target: sibling }, { kind: "agent_settled", target: exact }, { kind: "session_error", target: sibling },
+    ]);
+    expect(new Set(history.map(({ dedupeKey }) => dedupeKey)).size).toBe(3);
+    expect(new Set(history.map(({ eventId }) => eventId)).size).toBe(3);
+  });
+
   it("routes Desktop commands to the exact target and rejects a sibling generation", async () => {
     const exact = target("same-session", "endpoint-a", "generation-a");
     const sibling = target("same-session", "endpoint-b", "generation-b");

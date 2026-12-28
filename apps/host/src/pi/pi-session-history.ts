@@ -2,12 +2,20 @@ import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, readdir, realpath, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import {
+  addRecentPiEntry,
+  boundedPreviewText as boundedText,
+  MAX_MESSAGE_PREVIEW_LENGTH as MAX_PREVIEW_LENGTH,
+  projectPiMessage,
+  type PiMessageSummary,
+} from "./pi-message-summary.js";
 
 // 多目录共享上限，单个大目录也可复用全部预算。
 const MAX_CACHED_PROJECTS = 8;
 const MAX_CACHED_FILES = 8_192;
 const MAX_OPEN_FILES = 8;
-const MAX_PREVIEW_LENGTH = 256;
+const SDK_PREVIEW_TAIL_BYTES = 256 * 1024;
+const SDK_PREVIEW_CHUNK_BYTES = 16 * 1024;
 const MAX_HEADER_LENGTH = 1024 * 1024;
 const MAX_LINE_LENGTH = 4 * 1024 * 1024;
 const CHUNK_BYTES = 64 * 1024;
@@ -17,7 +25,7 @@ const SESSION_ID = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 
 type Entry = Record<string, unknown>;
 
-interface HistorySummary {
+interface HistorySummary extends PiMessageSummary {
   path: string;
   id: string;
   cwd: string;
@@ -96,26 +104,6 @@ function parseEntry(line: string): Entry | undefined {
   }
 }
 
-export function boundedText(text: string): string {
-  // 复制预览，避免 V8 的切片字符串在缓存中保留整行原文。
-  return Buffer.from(text.slice(0, MAX_PREVIEW_LENGTH), "utf16le").toString("utf16le");
-}
-
-function messagePreview(content: unknown): string {
-  if (typeof content === "string") return boundedText(content);
-  let preview = "";
-  if (Array.isArray(content)) {
-    for (const item of content) {
-      const block = asEntry(item);
-      if (block?.type !== "text" || typeof block.text !== "string" || !block.text) continue;
-      if (preview) preview += " ";
-      preview += block.text.slice(0, MAX_PREVIEW_LENGTH - preview.length);
-      if (preview.length >= MAX_PREVIEW_LENGTH) break;
-    }
-  }
-  return boundedText(preview);
-}
-
 /** 只读打开时的大小，限制残行，避免追赶持续追加的文件。 */
 async function* lines(file: FileHandle, size: number): AsyncGenerator<string | undefined> {
   const buffer = Buffer.allocUnsafe(CHUNK_BYTES);
@@ -192,6 +180,93 @@ export async function verifyHistoryHeader(file: FileHandle, path: string, expect
   throw new Error("target_unavailable");
 }
 
+export interface HistoryPreviewTarget extends HistoryIdentity {
+  path: string;
+}
+
+async function readSdkPreviewTail(file: FileHandle, size: number): Promise<PiMessageSummary> {
+  const floor = Math.max(0, size - SDK_PREVIEW_TAIL_BYTES);
+  const buffer = Buffer.allocUnsafe(size - floor);
+  const preview: PiMessageSummary = {};
+  let lineEnd = buffer.length;
+  // 先读最后一个小块，找到两种摘要就停止；拼接按字节定位，不切断 UTF-8。
+  for (let end = buffer.length; end > 0;) {
+    const begin = Math.max(0, end - SDK_PREVIEW_CHUNK_BYTES);
+    for (let offset = begin; offset < end;) {
+      const { bytesRead } = await file.read(buffer, offset, end - offset, floor + offset);
+      if (!bytesRead) return {};
+      offset += bytesRead;
+    }
+    for (let searchEnd = Math.min(end, lineEnd); searchEnd > begin;) {
+      const newline = buffer.subarray(begin, searchEnd).lastIndexOf(0x0a);
+      if (newline < 0) break;
+      const lineStart = begin + newline + 1;
+      if (lineEnd > lineStart && addRecentPiEntry(preview, parseEntry(buffer.toString("utf8", lineStart, lineEnd)))) return preview;
+      lineEnd = searchEnd = lineStart - 1;
+    }
+    end = begin;
+  }
+  // 达到 I/O 上限时丢弃窗口左侧不完整的记录，不返回半行或猜出的时间。
+  if (floor === 0 && lineEnd > 0) addRecentPiEntry(preview, parseEntry(buffer.toString("utf8", 0, lineEnd)));
+  return preview;
+}
+
+/** SDK 只提供拼接全文，无法区分角色或定位时间。仅补读已选列表行，按文件版本复用有界摘要。 */
+export class SdkHistoryPreviewReader {
+  private readonly cache = new Map<string, { revision: string; preview: PiMessageSummary }>();
+  private readonly flights = new Map<string, Promise<PiMessageSummary>>();
+
+  async read<T>(targets: readonly (readonly [T, HistoryPreviewTarget])[]): Promise<ReadonlyMap<T, PiMessageSummary>> {
+    const previews = new Map<T, PiMessageSummary>();
+    for (let start = 0; start < targets.length; start += MAX_OPEN_FILES) {
+      await Promise.all(targets.slice(start, start + MAX_OPEN_FILES).map(async ([record, target]) => {
+        previews.set(record, await this.one(target));
+      }));
+    }
+    return previews;
+  }
+
+  private one(target: HistoryPreviewTarget): Promise<PiMessageSummary> {
+    const key = JSON.stringify([target.path, target.sessionId, target.normalizedCwd]);
+    let pending = this.flights.get(key);
+    if (!pending) {
+      pending = this.refresh(key, target).finally(() => this.flights.delete(key));
+      this.flights.set(key, pending);
+    }
+    return pending;
+  }
+
+  private async refresh(key: string, target: HistoryPreviewTarget): Promise<PiMessageSummary> {
+    try {
+      const listed = await lstat(target.path, { bigint: true });
+      if (!listed.isFile()) return {};
+      const stamp = revision(listed);
+      const cached = this.cache.get(key);
+      this.cache.delete(key);
+      if (cached?.revision === stamp) {
+        this.cache.set(key, cached);
+        return cached.preview;
+      }
+      const file = await openHistoryFile(target.path);
+      try {
+        const opened = await file.stat({ bigint: true });
+        if (revision(opened) !== stamp || opened.size > BigInt(Number.MAX_SAFE_INTEGER)) return {};
+        await verifyHistoryHeader(file, target.path, target, opened);
+        const preview = await readSdkPreviewTail(file, Number(opened.size));
+        if (revision(await lstat(target.path, { bigint: true })) !== stamp) return {};
+        this.cache.set(key, { revision: stamp, preview });
+        if (this.cache.size > MAX_CACHED_FILES) this.cache.delete(this.cache.keys().next().value!);
+        return preview;
+      } finally {
+        await file.close();
+      }
+    } catch {
+      // 预览是可选字段。列表后删除、替换或无法安全打开时，不降低列表的可用性。
+      return {};
+    }
+  }
+}
+
 async function summarize(file: FileHandle, size: number, cwd: string, path: string): Promise<HistorySummary | undefined> {
   let summary: HistorySummary | undefined;
   let activity = 0;
@@ -211,12 +286,14 @@ async function summarize(file: FileHandle, size: number, cwd: string, path: stri
       summary.model = boundedText(provider + entry.modelId.slice(0, MAX_PREVIEW_LENGTH));
     } else if (entry?.type === "message") {
       summary.messageCount++;
-      const message = asEntry(entry.message);
-      if (message?.role !== "user" && message?.role !== "assistant") continue;
-      const time = typeof message.timestamp === "number" ? message.timestamp
-        : typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : NaN;
-      if (time > activity && time <= 8.64e15) activity = time;
-      if (!summary.firstMessage && message.role === "user") summary.firstMessage = messagePreview(message.content);
+      const message = projectPiMessage(entry.message, entry.timestamp);
+      if (!message) continue;
+      if (message.at !== undefined && message.at > activity) activity = message.at;
+      if (message.text) summary.lastMessage = message.text;
+      if (message.role === "user") {
+        if (!summary.firstMessage && message.text) summary.firstMessage = message.text;
+        if (message.at !== undefined) summary.lastUserMessageAt = new Date(message.at).toISOString();
+      }
     }
   }
   if (summary) {
@@ -248,8 +325,8 @@ async function readSummary(path: string, cwd: string, cached?: FileSummary): Pro
       || comparisonKey(physicalPath) !== comparisonKey(path)) return undefined;
     const summary = await summarize(file, Number(opened.size), cwd, path);
     const current = await ifPresent(lstat(path, { bigint: true }));
-    if (!current?.isFile() || !sameFile(opened, current)) return undefined;
-    // 若读取期间有追加，下次 lstat 会使这份摘要失效。
+    if (!current?.isFile() || revision(opened) !== revision(current)) return undefined;
+    // 本次读取期间发生追加或原地改写时，下次查询重新读取，不缓存混合版本。
     return { revision: revision(opened), summary };
   } finally {
     await file.close();

@@ -165,6 +165,8 @@ export class DesktopBrokerProjectedRegistry {
         else registration.thinkingLevel = mutation.level;
       } else if (mutation.kind === "runtime_status") {
         registration.runtimeStatus = mutation.runtimeStatus;
+        // Runtime-only deltas invalidate the previous summary's settlement evidence.
+        if (registration.summary) delete registration.summary.settledOutcome;
       } else if (mutation.kind === "execution_summary") {
         if (registration.executionSummary && mutation.summary.revision <= registration.executionSummary.revision) {
           this.invalidate();

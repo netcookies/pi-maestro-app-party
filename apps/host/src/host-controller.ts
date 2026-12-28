@@ -19,6 +19,7 @@ import { VersionDetector, type ComponentVersions } from "./version-detector.js";
 import { searchInJsonl } from "./jsonl-pager.js";
 import { JsonlTailWatcher } from "./jsonl-tail-watcher.js";
 import { EventLog } from "./event-log.js";
+import { SessionReading } from "./application/session-reading.js";
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -30,7 +31,7 @@ import { NotificationConfigStore } from "./notifications/notification-config.js"
 import { NotificationDispatcher } from "./notifications/notification-dispatcher.js";
 import { notificationProviders } from "./notifications/providers/index.js";
 import { notificationEventFromHostEvent } from "./notifications/notification-normalizer.js";
-import type { HerdrLaunchSettings, HerdrRuntime, HerdrSettingsSnapshot } from "@maestro-mobile/mobile-sdk/protocol";
+import type { HerdrLaunchSettings, HerdrRuntime, HerdrSettingsSnapshot, MessageAnchor } from "@maestro-mobile/mobile-sdk/protocol";
 import { HerdrAdapter, type HerdrRuntimeProbe, type HerdrServerStatus } from "./herdr-adapter.js";
 import { HerdrSessionLaunchService, type HerdrCloseEvent } from "./herdr-session-launch-service.js";
 import { HerdrLaunchStore, type HerdrLaunchStoreData } from "./herdr-launch-store.js";
@@ -41,6 +42,10 @@ function targetKey(target: DesktopPluginTarget): string {
 
 function notificationSessionLabel(sessionId: string): string {
   return sessionId.length > 12 ? sessionId.slice(0, 8) : sessionId;
+}
+
+function publicDesktopSummary({ settledOutcome: _settledOutcome, ...summary }: DesktopPluginSessionSummary): Omit<DesktopPluginSessionSummary, "settledOutcome"> {
+  return summary;
 }
 
 function planKey(target: DesktopPluginTarget, requestId: string, kind: DesktopPlanRequest["kind"]): string {
@@ -99,6 +104,7 @@ export class HostController {
   private desktopBrokerLinkHealth: () => boolean = () => this.desktopPluginRegistry.isValid;
   private desktopBrokerFlapping: () => boolean = () => false;
   private readonly desktopControlGateway: DesktopControlGatewayService;
+  readonly reading: SessionReading;
   private readonly sessionQueryService: SessionQueryService;
   private readonly applicationRouter: ApplicationCommandRouter;
   private telemetryCache: string | null = null;
@@ -110,9 +116,9 @@ export class HostController {
   private readonly herdrAdapter = new HerdrAdapter();
   private readonly herdrLaunchService: HerdrSessionLaunchService;
   private readonly herdrLaunchStore = new HerdrLaunchStore();
-  private readonly notificationHostInstanceId = `${process.pid}-${Date.now()}`;
+  private readonly notificationHostInstanceId = randomUUID();
   private notificationSequence = 0;
-  private readonly emitToListeners: (event: HostEvent) => void;
+  private readonly emitToListeners: (event: HostEvent, desktopInputAt?: string) => void;
   private maestroPollTimer: ReturnType<typeof setInterval> | null = null;
   private maestroDetected = false;
   private readonly versionDetector = new VersionDetector();
@@ -132,6 +138,7 @@ export class HostController {
     this.monitorReadService = new MonitorReadService(() => this.telemetryReader.read());
     this.desktopControlGateway = new DesktopControlGatewayService(this.desktopPluginRegistry);
     this.sessionCommandService = new SessionCommandService(this.sessionDirectory, this.desktopControlGateway);
+    this.reading = new SessionReading(this.sessionDirectory, this.sessionCatalog);
     this.sessionQueryService = new SessionQueryService(
       this.sessionCatalog,
       this.sessionDirectory,
@@ -160,16 +167,26 @@ export class HostController {
     this.notificationOutbox = new NotificationOutbox(notificationPaths?.outboxPath ?? join(notificationRoot, "maestro-mobile-notification-outbox.json"));
     this.notificationDispatcher = new NotificationDispatcher(this.notificationOutbox, this.notificationConfig, notificationProviders);
     this.notificationDispatcher.start();
-    this.emitToListeners = (event: HostEvent) => {
+    this.emitToListeners = (event: HostEvent, desktopInputAt?: string) => {
       const notification = notificationEventFromHostEvent(event, {
         hostInstanceId: this.notificationHostInstanceId,
         nextSequence: () => ++this.notificationSequence,
       });
       if (notification) {
+        if (event.type === "session_error") {
+          // 不同轮次可有相同的脱敏错误文案，不应被 Outbox 或 App 当成同一次失败。
+          notification.eventId = notification.dedupeKey = `${this.notificationHostInstanceId}:${event.seq}:session_error`;
+        }
         void this.notificationDispatcher.enqueue(notification).catch(() => undefined);
         const notificationFrame = this.eventLog.record({
           type: "notification_event",
           eventId: notification.eventId,
+          instanceId: this.notificationHostInstanceId,
+          target: notification.target,
+          requestId: notification.requestId,
+          deadlineAt: notification.deadlineAt,
+          priority: notification.priority,
+          desktopInputAt: desktopInputAt ?? (notification.target ? this.sessionDirectory.resolve(notification.target)?.desktopInputAt : undefined),
           kind: notification.kind,
           sessionId: notification.sessionId,
           title: notification.title,
@@ -189,6 +206,40 @@ export class HostController {
 
   get startedAt(): number {
     return this._startedAt;
+  }
+
+  notificationsSince(after: number, instanceId?: string) {
+    return this.eventLog.notificationHistory(this.notificationHostInstanceId, after, instanceId);
+  }
+
+  windowEvent(event: HostEvent): HostEvent {
+    if ((event.type !== "timeline_item" && event.type !== "timeline_snapshot") || !event.target) return event;
+    const preview = (item: TimelineItem): TimelineItem => {
+      if (item.kind !== "tool" || item.text.length <= 2048 || item.bodyTruncated) return item;
+      return { ...item, text: item.text.slice(0, 2048), bodyTruncated: true,
+        bodyAnchor: { generation: `live:${this.notificationHostInstanceId}`, index: event.seq, itemId: item.id } };
+    };
+    if (event.type === "timeline_item") {
+      const item = preview(event.item);
+      return item === event.item ? event : { ...event, item };
+    }
+    return event.items.some((item) => item.kind === "tool" && item.text.length > 2048)
+      ? { ...event, items: event.items.map(preview) } : event;
+  }
+
+  readToolBody(target: SessionTargetIdentity, anchor: MessageAnchor, offset: number) {
+    if (!anchor.generation.startsWith("live:")) return this.reading.toolBody(target, anchor, offset);
+    if (anchor.generation !== `live:${this.notificationHostInstanceId}` || this.directory.resolve(target)?.kind !== "desktop") {
+      throw new Error("history_changed");
+    }
+    return this.eventLog.toolBody(target, anchor, offset);
+  }
+
+  async windowSnapshot(target: SessionTargetIdentity) {
+    const result = await this.sessionQueryService.snapshot(target, false);
+    if (!result.value?.session.sessionFile) return result;
+    const { items, ...window } = await this.reading.window(target, { direction: "latest", limit: 80 });
+    return { ...result, value: { ...result.value, window, timeline: items, hasMoreHistory: window.start > 0 } };
   }
 
   get nextEventSequence(): number {
@@ -285,7 +336,7 @@ export class HostController {
 
   getDesktopCurrentStatus(target?: DesktopPluginTarget): {
     broker: { connected: boolean; projectionValid: boolean; brokerInstanceId?: string; revision: number; flapping: boolean };
-    targets: Array<{ target: DesktopPluginTarget; runtimeStatus: DesktopPluginRuntimeStatus; thinkingLevel?: string; summary?: DesktopPluginSessionSummary }>;
+    targets: Array<{ target: DesktopPluginTarget; runtimeStatus: DesktopPluginRuntimeStatus; thinkingLevel?: string; summary?: ReturnType<typeof publicDesktopSummary> }>;
   } {
     const targets = this.desktopPluginRegistry.list()
       .filter((registration) => !target || targetKey(registration.target) === targetKey(target))
@@ -293,7 +344,7 @@ export class HostController {
         target: { ...registration.target },
         runtimeStatus: registration.runtimeStatus,
         ...(registration.thinkingLevel ? { thinkingLevel: registration.thinkingLevel } : {}),
-        ...(registration.summary ? { summary: structuredClone(registration.summary) } : {}),
+        ...(registration.summary ? { summary: structuredClone(publicDesktopSummary(registration.summary)) } : {}),
       }));
     return {
       broker: {
@@ -336,7 +387,8 @@ export class HostController {
         this.registerDesktopTarget(record.target);
       }
       this.projectedDesktopTargets.set(key, { ...record.target });
-      this.syncDesktopRuntimeStatus(record.target, record.runtimeStatus);
+      this.syncDesktopRuntimeStatus(record.target, record.runtimeStatus, record.summary?.desktopInputAt,
+        record.summary?.runtimeStatus === "idle" ? record.summary.settledOutcome : undefined);
       if (modelChanged) {
         this.pendingDesktopModels.delete(key);
         this.syncDesktopModel(record.target, record.model);
@@ -392,29 +444,45 @@ export class HostController {
     this.publishDesktopSessionUpdated(target);
   }
 
-  syncDesktopRuntimeStatus(target: DesktopPluginTarget, runtimeStatus: DesktopPluginRuntimeStatus): void {
+  syncDesktopRuntimeStatus(
+    target: DesktopPluginTarget,
+    runtimeStatus: DesktopPluginRuntimeStatus,
+    desktopInputAt?: string,
+    settledOutcome?: DesktopPluginSessionSummary["settledOutcome"],
+  ): void {
     const current = this.sessionDirectory.resolve(target);
-    if (!current) return;
+    if (current?.kind !== "desktop") return;
     const key = targetKey(target);
     const previous = this.desktopRuntimeStatuses.get(key);
     this.desktopRuntimeStatuses.set(key, runtimeStatus);
     if (previous === runtimeStatus) return;
     if (previous === "running" && runtimeStatus === "idle") {
-      const notification = {
-        eventId: `${this.notificationHostInstanceId}:${++this.notificationSequence}:agent_settled:${key}`,
-        kind: "agent_settled" as const,
-        sessionId: target.sessionId,
-        target: { ...target },
-        title: `Agent 回复已完成 · ${notificationSessionLabel(target.sessionId)}`,
-        body: "桌面会话本轮执行已完成",
-        occurredAt: new Date().toISOString(),
-        dedupeKey: `agent_settled:${key}:${this.notificationSequence}`,
-        priority: "normal" as const,
-      };
-      void this.notificationDispatcher.enqueue(notification).catch(() => undefined);
-      const frame = this.eventLog.record({ type: "notification_event", ...notification });
-      for (const listener of this.listeners) {
-        try { listener(frame); } catch { /* ignore */ }
+      const lastInput = desktopInputAt ?? current.desktopInputAt;
+      if (settledOutcome === "failed") {
+        this.emitToListeners(this.eventLog.record({
+          type: "session_error",
+          sessionId: target.sessionId,
+          target: { ...target },
+          error: { code: "model_error", source: "model", message: "桌面会话本轮执行失败" },
+        }), lastInput);
+      } else if (settledOutcome !== "aborted") {
+        // 旧插件没有终态证据，继续按既有规则提示完成。
+        const notification = {
+          eventId: `${this.notificationHostInstanceId}:${++this.notificationSequence}:agent_settled:${key}`,
+          kind: "agent_settled" as const,
+          sessionId: target.sessionId,
+          target: { ...target },
+          title: `Agent 回复已完成 · ${notificationSessionLabel(target.sessionId)}`,
+          body: "桌面会话本轮执行已完成",
+          occurredAt: new Date().toISOString(),
+          dedupeKey: `agent_settled:${key}:${this.notificationSequence}`,
+          priority: "normal" as const,
+        };
+        void this.notificationDispatcher.enqueue(notification).catch(() => undefined);
+        const frame = this.eventLog.record({ type: "notification_event", ...notification, instanceId: this.notificationHostInstanceId, desktopInputAt: lastInput });
+        for (const listener of this.listeners) {
+          try { listener(frame); } catch { /* ignore */ }
+        }
       }
     }
     const now = new Date().toISOString();
@@ -425,7 +493,7 @@ export class HostController {
   }
 
   syncDesktopSessionSummary(target: DesktopPluginTarget, summary: DesktopPluginSessionSummary): void {
-    this.publishDesktopSummary(target, summary);
+    this.publishDesktopSummary(target, publicDesktopSummary(summary));
   }
 
   private async publishDesktopSessionUpdated(target: DesktopPluginTarget, includeTimeline = false): Promise<SessionSnapshot | undefined> {

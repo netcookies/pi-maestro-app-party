@@ -5,10 +5,15 @@ import { HISTORY_CHANGED, type SessionHistoryPage } from "@maestro-mobile/shared
 import type { UsageTotals } from "../usage-reader.js";
 import { replayPageBeforeJsonl, replayTailFromJsonl } from "../jsonl-pager.js";
 
+type HistoryListPreview = Pick<HostSessionSummary, "lastMessage" | "lastUserMessageAt">;
+
 export interface SessionListSource {
   readonly projectRoot?: string;
   listSessions(cwd?: string): Promise<unknown[]>;
+  readHistoryPreviews?(records: readonly unknown[]): Promise<ReadonlyMap<unknown, HistoryListPreview>>;
 }
+
+const MAX_LIST_PAGE_SIZE = 100;
 
 export interface SessionListOptions {
   scope?: HostSessionListScope;
@@ -39,6 +44,9 @@ function summaryOf(record: Record<string, unknown>): HostSessionSummary {
   const cwd = typeof record.cwd === "string" && record.cwd ? normalize(record.cwd) : "";
   const title = String(record.firstMessage ?? record.title ?? "");
   const path = String(record.path ?? record.sessionFile ?? "");
+  const lastMessage = typeof record.lastMessage === "string" && record.lastMessage.length <= 256 ? record.lastMessage : undefined;
+  const lastUserMessageAt = typeof record.lastUserMessageAt === "string" && Number.isFinite(Date.parse(record.lastUserMessageAt))
+    ? asIso(record.lastUserMessageAt) : undefined;
 
   const target: SessionTargetIdentity = {
     sessionId: String(record.id ?? ""),
@@ -62,6 +70,8 @@ function summaryOf(record: Record<string, unknown>): HostSessionSummary {
     messageCount: typeof record.messageCount === "number" ? record.messageCount : 0,
     updatedAt: asIso(record.modified ?? record.updatedAt),
     ...(record.created || record.createdAt ? { createdAt: asIso(record.created ?? record.createdAt) } : {}),
+    ...(lastMessage !== undefined ? { lastMessage } : {}),
+    ...(lastUserMessageAt ? { lastUserMessageAt } : {}),
   };
 }
 
@@ -135,8 +145,10 @@ function summaryForTarget(
 ): HostSessionSummary {
   const cwd = target.identity.normalizedCwd;
   const cwdName = cwd.split("/").filter(Boolean).at(-1) ?? cwd;
+  // 历史记录可提供标题，消息与桌面输入只认精确 live target 的投影。
+  const { lastMessage: _message, lastUserMessageAt: _userAt, desktopInputAt: _inputAt, ...metadata } = base ?? {};
   return {
-    ...base,
+    ...metadata,
     id: target.identity.sessionId,
     sessionId: target.identity.sessionId,
     endpointId: target.identity.endpointId,
@@ -152,6 +164,9 @@ function summaryForTarget(
     presentation: presentationForTarget(target, revision, sourcePresentation),
     ...(target.activeSince ? { activeSince: target.activeSince } : {}),
     ...(target.lastActivityAt ? { lastActivityAt: target.lastActivityAt } : {}),
+    ...(target.lastMessage !== undefined ? { lastMessage: target.lastMessage } : {}),
+    ...(target.lastUserMessageAt ? { lastUserMessageAt: target.lastUserMessageAt } : {}),
+    ...(target.desktopInputAt ? { desktopInputAt: target.desktopInputAt } : {}),
     ...(target.summaryRevision !== undefined ? { summaryRevision: target.summaryRevision } : {}),
     ...(target.usage ? { usage: target.usage, totalTokens: target.usage.totalTokens, cost: target.usage.cost } : {}),
     ...(target.context !== undefined ? { context: target.context } : {}),
@@ -180,19 +195,24 @@ export class SessionQueryService {
       throw new Error("targeted session lookup cannot be combined with paging or search filters");
     }
     if (options.cursor && options.limit === undefined) throw new Error("cursor requires limit");
-    if (options.limit !== undefined && (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 100)) {
+    if (options.limit !== undefined && (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > MAX_LIST_PAGE_SIZE)) {
       throw new Error("limit must be between 1 and 100");
     }
     const cursor = options.cursor ? readCursor(options.cursor) : undefined;
     const projectCwds = options.projectCwds?.map((cwd) => normalize(cwd.trim())).filter(Boolean);
     const query = options.query?.trim().toLocaleLowerCase();
     const records = options.scope ? [] : await this.source.listSessions(options.cwd);
-    const summaries = records.map((record) => summaryOf(record as Record<string, unknown>));
+    const historyRecords = new Map<HostSessionSummary, unknown>();
+    const summaries = records.map((record) => {
+      const summary = summaryOf(record as Record<string, unknown>);
+      if (summary.path && this.source.readHistoryPreviews) historyRecords.set(summary, record);
+      return summary;
+    });
     const catalogCwd = options.cwd ?? this.source.projectRoot;
     const historyIds = new Set<string>();
     for (const summary of summaries) {
       if (!summary.target || !summary.path) continue;
-      this.directory.registerHistoryTarget(summary.target, summary.path);
+      this.directory.registerHistoryTarget(summary.target, summary.path, summary.messageCount);
       historyIds.add(summary.sessionId);
     }
     if (!options.scope && catalogCwd) this.directory.pruneHistory(resolve(catalogCwd), historyIds);
@@ -283,17 +303,19 @@ export class SessionQueryService {
     if (targeted) {
       const selectedSessionIds = new Set(options.sessionIds ?? []);
       const latestForCwds = new Set(options.latestForCwds ?? []);
-      const selectedCwds = new Set<string>();
+      const selectedCwds = new Map<string, string>();
       if (latestForCwds.size > 0) {
         for (const session of sessions) {
           if (latestForCwds.has(session.cwd) && !selectedCwds.has(session.cwd)) {
-            selectedCwds.add(session.cwd);
-            selectedSessionIds.add(session.sessionId);
+            selectedCwds.set(session.cwd, session.sessionId);
+            if (selectedCwds.size === latestForCwds.size) break;
           }
         }
       }
+      const selected = sessions.filter((session) => selectedSessionIds.has(session.sessionId)
+        || selectedCwds.get(session.cwd) === session.sessionId);
       return {
-        sessions: sessions.filter((session) => selectedSessionIds.has(session.sessionId)).map((session) => this.withPresentation(session)),
+        sessions: await this.presentListPage(selected, historyRecords),
         observedAt,
         targeted: true,
       };
@@ -308,14 +330,31 @@ export class SessionQueryService {
       sessions = sessions.slice(start, start + options.limit);
       const last = sessions.at(-1);
       return {
-        sessions: sessions.map((session) => this.withPresentation(session)),
+        sessions: await this.presentListPage(sessions, historyRecords),
         observedAt,
         hasMore: start + sessions.length < total,
         total,
         ...(start + sessions.length < total && last ? { nextCursor: cursorFor(last, asOf) } : {}),
       };
     }
-    return { sessions: sessions.map((session) => this.withPresentation(session)), observedAt };
+    return { sessions: await this.presentListPage(sessions, historyRecords), observedAt };
+  }
+
+  private async presentListPage(sessions: readonly HostSessionSummary[], historyRecords: ReadonlyMap<HostSessionSummary, unknown>): Promise<HostSessionSummary[]> {
+    const selected: unknown[] = [];
+    if (historyRecords.size > 0) {
+      // 在过滤、排序和分页之后补齐。旧端仍可拿到全列表，但不会因此多读整个项目。
+      for (const session of sessions) {
+        const record = historyRecords.get(session);
+        if (record !== undefined) selected.push(record);
+        if (selected.length >= MAX_LIST_PAGE_SIZE) break;
+      }
+    }
+    const loaded = selected.length > 0 ? await this.source.readHistoryPreviews?.(selected) : undefined;
+    return sessions.map((session) => {
+      const preview = loaded?.get(historyRecords.get(session));
+      return this.withPresentation(preview ? { ...session, ...preview } : session);
+    });
   }
 
   async snapshot(target: SessionTargetIdentity, includeTimeline = true): Promise<QueryResult<SessionSnapshot>> {

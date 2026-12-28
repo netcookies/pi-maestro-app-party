@@ -870,13 +870,14 @@ export class DesktopPluginIpcClient {
     await this.sendEvent(event);
   }
 
-  async sendSessionSummary(event: Extract<DesktopPluginEvent, { event: "session_summary" }>): Promise<void> {
+  async sendSessionSummary(event: Extract<DesktopPluginEvent, { event: "session_summary" }>, allowRuntimeFallback = true): Promise<void> {
     await this.connect();
     if (this.supportsSessionSummary) {
       await this.sendEvent(event);
       return;
     }
-    if (this.supportsRuntimeStatus) {
+    // 只有输入时间更新时，不向未协商摘要的旧 Broker 伪发运行状态事件。
+    if (allowRuntimeFallback && this.supportsRuntimeStatus) {
       await this.sendEvent({
         type: "desktop_plugin_event",
         event: "runtime_status",

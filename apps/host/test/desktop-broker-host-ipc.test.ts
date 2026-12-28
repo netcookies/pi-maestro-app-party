@@ -106,6 +106,14 @@ describe("DesktopBrokerHostIpc", () => {
     await pluginClient.connect();
     await waitFor(() => host?.projection.resolve(target) !== undefined);
     expect(host.projection.epoch).toBe("broker-1");
+    const summary = {
+      runtimeStatus: "idle" as const, settledOutcome: "aborted" as const, lastMessage: "The current reply",
+      lastUserMessageAt: "2026-01-01T00:00:00.000Z", desktopInputAt: "2026-01-01T00:00:01.000Z",
+    };
+    await pluginClient.sendSessionSummary({ type: "desktop_plugin_event", event: "session_summary", summary });
+    await waitFor(() => host?.projection.resolve(target)?.summary?.desktopInputAt === summary.desktopInputAt);
+    expect(host.projection.resolve(target)?.summary).toEqual(summary);
+    expect(host.projection.revision).toBe(broker.registry.revision);
 
     await host.close();
     await pluginClient.sendAskRequest({ type: "desktop_ask_request", requestId: "ask-during-reconnect", toolCallId: "tool-1", questions: [{ question: "Continue?" }] });
@@ -116,8 +124,15 @@ describe("DesktopBrokerHostIpc", () => {
     await waitFor(() => host?.projection.resolve(target) !== undefined);
     await waitFor(() => replayed.length === 1);
     expect(replayed).toMatchObject([{ target, request: { requestId: "ask-during-reconnect" } }]);
+    expect(host.projection.resolve(target)?.summary).toEqual(summary);
     expect(host.projection.isValid).toBe(true);
     expect(pluginClient.isConnected).toBe(true);
+
+    // A runtime-only delta from a legacy path must not carry an earlier run's outcome.
+    await pluginClient.sendRuntimeStatus({ type: "desktop_plugin_event", event: "runtime_status", runtimeStatus: "running" });
+    await waitFor(() => host?.projection.resolve(target)?.runtimeStatus === "running");
+    expect(host.projection.resolve(target)?.summary).not.toHaveProperty("settledOutcome");
+    expect(broker.registry.resolve(target)?.summary).not.toHaveProperty("settledOutcome");
   });
   it("closes an unauthenticated uplink during shutdown", async () => {
     const dir = await mkdtemp(join(tmpdir(), "maestro-broker-host-close-"));

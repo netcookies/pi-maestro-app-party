@@ -55,6 +55,8 @@ export type ProtocolCapability =
   | "monitor_read"
   | "session_filter"
   | "session_list_scope"
+  | "session_windows"
+  | "notification_history"
   | "execution_projection_read"
   | "plan"
   | "plan_refine"
@@ -190,8 +192,39 @@ export type HostFrame = HostEvent | ProtocolReady | ProtocolErrorFrame | Command
 export type ClientFrame = ProtocolHello | ClientCommand;
 
 
+export interface MessageAnchor {
+  index: number;
+  generation: string;
+  itemId?: string;
+}
+
+export interface WindowQuery {
+  direction: "latest" | "before" | "after" | "around";
+  anchor?: MessageAnchor;
+  limit: number;
+}
+
+export interface SessionWindow {
+  items: TimelineItem[];
+  generation: string;
+  start: number;
+  end: number;
+  totalEntries: number;
+}
+
+export interface ToolBodyPage { text: string; nextOffset?: number }
+export interface HistoryHit { target: SessionTargetIdentity; anchor: MessageAnchor; text: string; kind: string }
+export interface HistoryMatches { matches: HistoryHit[]; nextCursor?: string }
+export interface HistorySearch { keyword: string; cursor?: string; questionsOnly?: boolean }
+export type NotificationRecord = Extract<HostEvent, { type: "notification_event" }>;
+export interface NotificationHistory { instanceId: string; through: number; gap: boolean; events: NotificationRecord[]; hasMore: boolean }
+
 export interface TimelineItem {
   id: string;
+  anchor?: MessageAnchor;
+  /** 未落盘的实时工具只允许临时查阅正文，不能当成可恢复的历史坐标。 */
+  bodyAnchor?: MessageAnchor;
+  bodyTruncated?: boolean;
   kind: "user" | "assistant" | "thinking" | "tool" | "system" | "notice";
   text: string;
   createdAt: string;
@@ -244,6 +277,9 @@ export interface SessionContextUsage {
  * published only at semantic checkpoints such as agent_end or session_compact.
  */
 export interface SessionSummaryPatch {
+  lastMessage?: string;
+  lastUserMessageAt?: string;
+  desktopInputAt?: string;
   /** Invalidate previously merged summary fields for this exact target. */
   reset?: boolean;
   runtimeStatus?: SessionRuntimeStatus;
@@ -257,6 +293,7 @@ export interface SessionSummaryPatch {
 }
 
 export interface SessionSnapshot {
+  window?: Omit<SessionWindow, "items">;
   session: SessionState;
   timeline: TimelineItem[];
   nextSeq: number;
@@ -270,6 +307,9 @@ export interface SessionSnapshot {
 
 /** Host 端 Pi 已存在会话的摘要（移动端只读列表用，不携带大字段） */
 export interface HostSessionSummary {
+  lastMessage?: string;
+  lastUserMessageAt?: string;
+  desktopInputAt?: string;
   /** Compatibility alias for sessionId; both identify the same Pi session. */
   id: string;
   sessionId: string;
@@ -674,6 +714,8 @@ export interface ExtensionUiRequest {
   id: string;
   sessionId: string;
   method: ExtensionUiMethod;
+  /** 只有可信生产者明确标记的普通文本提问可在解锁后回复。 */
+  quickReply?: "plain_text";
   title?: string;
   message?: string;
   options?: string[];
@@ -749,7 +791,7 @@ export type HostEvent =
   | { type: "maestro_state"; state: MaestroState; seq: number }
   | { type: "monitor_state"; state: MonitorState; seq: number }
   | { type: "teammate_event"; scheduleId: string; dispatchId?: string; status: string; seq: number }
-  | { type: "notification_event"; eventId: string; kind: "ask_pending" | "plan_pending" | "plan_review_pending" | "plan_confirm_pending" | "agent_settled" | "session_error"; sessionId: string; target?: SessionTargetIdentity; requestId?: string; deadlineAt?: number; title: string; body: string; occurredAt: string; dedupeKey: string; seq: number }
+  | { type: "notification_event"; priority?: "normal" | "high"; desktopInputAt?: string; instanceId?: string; eventId: string; kind: "ask_pending" | "plan_pending" | "plan_review_pending" | "plan_confirm_pending" | "agent_settled" | "session_error"; sessionId: string; target?: SessionTargetIdentity; requestId?: string; deadlineAt?: number; title: string; body: string; occurredAt: string; dedupeKey: string; seq: number }
   | { type: "error"; code: string; message: string; seq: number }
   | { type: "herdr_availability"; status: string; version?: string; protocol?: number; requestId?: string; seq: number }
   | { type: "herdr_launch"; requestId: string; status: "accepted" | "ready" | "failed" | "unknown"; stage: string; paneId?: string; target?: SessionTargetIdentity; /** 实际使用的运行时（auto 解析后回显） */ runtime?: "pi" | "pi-bolt"; error?: HostError; seq: number };
@@ -820,6 +862,11 @@ export type ClientCommandPayload =
   | { type: "update_herdr_settings"; patch: { settings?: Partial<Pick<HerdrLaunchSettings, "runtime" | "resumeHistory" | "autoCleanupSpace">>; addFavorite?: string; removeFavorite?: string; /** 整表替换，表达排序与批量整理 */ reorderFavorites?: string[] } }
   | { type: "close_all_herdr_sessions" }
   | ({ type: "close_herdr_session" } & TargetedSessionCommand)
+  | ({ type: "read_session_window" } & TargetedSessionCommand & WindowQuery)
+  | ({ type: "read_tool_body"; anchor: MessageAnchor; offset: number } & TargetedSessionCommand)
+  | ({ type: "search_session_messages" } & TargetedSessionCommand & HistorySearch)
+  | ({ type: "search_project_history"; cwd: string } & HistorySearch)
+  | { type: "get_notification_history"; instanceId?: string; after: number }
   | ({ type: "load_more_history"; count?: number } & TargetedSessionCommand)
   | ({ type: "search_history"; keyword: string; maxResults?: number; previewLength?: number } & TargetedSessionCommand)
   | ({ type: "list_models" } & TargetedSessionCommand)
@@ -908,8 +955,24 @@ export class ProtocolError extends Error {
   }
 }
 
+export function isSessionWindowBounds(value: unknown): value is Omit<SessionWindow, "items"> {
+  return isRecord(value) && typeof value.generation === "string" && value.generation.length > 0 && value.generation.length <= 128
+    && isNonNegativeSafeInteger(value.start) && isNonNegativeSafeInteger(value.end) && isNonNegativeSafeInteger(value.totalEntries)
+    && value.start <= value.end && value.end <= value.totalEntries && value.end - value.start <= 500;
+}
+
+export function isMessageAnchor(value: unknown): value is MessageAnchor {
+  return isRecord(value) && isNonNegativeSafeInteger(value.index) && isString(value.generation)
+    && value.generation.length > 0 && value.generation.length <= 128 && optionalString(value.itemId)
+    && (value.itemId === undefined || (typeof value.itemId === "string" && value.itemId.length <= 4096));
+}
+
 export function isTimelineItem(value: unknown): value is TimelineItem {
-  if (!isRecord(value) || !isString(value.id) || !isString(value.createdAt)) return false;
+  // 历史 JSONL 可无时间戳，Host 使用空字符串作为未知时间，不应用当前时间伪造它。
+  if (!isRecord(value) || !isString(value.id) || typeof value.createdAt !== "string") return false;
+  if (value.anchor !== undefined && !isMessageAnchor(value.anchor)) return false;
+  if (value.bodyAnchor !== undefined && (!isMessageAnchor(value.bodyAnchor) || value.bodyAnchor.itemId !== value.id || value.kind !== "tool")) return false;
+  if (value.bodyTruncated !== undefined && typeof value.bodyTruncated !== "boolean") return false;
   if (typeof value.text !== "string") return false;
   if (!["user", "assistant", "thinking", "tool", "system", "notice"].includes(String(value.kind))) return false;
   if (value.kind === "notice" && !isString(value.noticeKind)) return false;
@@ -1018,6 +1081,7 @@ export function isHostEvent(value: unknown): value is HostEvent {
         && value.kind !== undefined && isString(value.sessionId)
         && (value.target === undefined || (isSessionTargetIdentity(value.target) && value.target.sessionId === value.sessionId))
         && optionalString(value.requestId) && optionalFiniteNumber(value.deadlineAt)
+        && optionalEnum(value.priority, "normal", "high") && optionalString(value.desktopInputAt) && optionalString(value.instanceId)
         && isString(value.title) && isString(value.body) && isString(value.occurredAt) && isString(value.dedupeKey);
     case "herdr_availability":
       return isString(value.status) && optionalString(value.version) && optionalFiniteNumber(value.protocol) && optionalString(value.requestId);
@@ -1040,7 +1104,7 @@ export function isClientCommand(value: unknown): value is ClientCommand {
   if (value.id !== undefined && !isString(value.id)) return false;
   if (value.target !== undefined && !isSessionTargetIdentity(value.target)) return false;
   if (value.type !== "open_session" && value.type !== "close_session"
-    && value.type !== "list_host_sessions"
+    && value.type !== "list_host_sessions" && value.type !== "get_notification_history" && value.type !== "search_project_history"
     && value.type !== "get_maestro_settings" && value.type !== "get_notification_config"
     && value.type !== "update_notification_config" && value.type !== "test_notification" && value.type !== "get_maestro_state"
     && value.type !== "get_monitor_state"
@@ -1080,6 +1144,22 @@ export function isClientCommand(value: unknown): value is ClientCommand {
     case "get_execution_projections":
     case "ping":
       return true;
+    case "read_session_window":
+      return isSessionTargetIdentity(value.target) && value.target.sessionId === value.sessionId
+        && isNonNegativeSafeInteger(value.limit) && value.limit > 0 && value.limit <= 500
+        && (value.direction === "latest" ? value.anchor === undefined
+          : (value.direction === "before" || value.direction === "after" || value.direction === "around") && isMessageAnchor(value.anchor));
+    case "read_tool_body":
+      return isSessionTargetIdentity(value.target) && value.target.sessionId === value.sessionId
+        && isMessageAnchor(value.anchor) && Boolean(value.anchor.itemId) && isNonNegativeSafeInteger(value.offset);
+    case "search_session_messages":
+    case "search_project_history":
+      return (value.type === "search_project_history" ? isString(value.cwd) && !!value.cwd.trim() && !value.cwd.includes("\0") && value.target === undefined && value.questionsOnly === undefined
+        : isSessionTargetIdentity(value.target) && value.target.sessionId === value.sessionId && (value.questionsOnly === undefined || typeof value.questionsOnly === "boolean"))
+        && typeof value.keyword === "string" && (value.questionsOnly === true || !!value.keyword.trim()) && value.keyword.length <= 500
+        && (value.cursor === undefined || (isString(value.cursor) && value.cursor.length <= 4096));
+    case "get_notification_history":
+      return isNonNegativeSafeInteger(value.after) && optionalString(value.instanceId) && value.target === undefined;
     case "load_more_history":
       return isString(value.sessionId) && optionalFiniteNumber(value.count);
     case "search_history":
@@ -1361,7 +1441,7 @@ export function isSessionTargetIdentity(value: unknown): value is SessionTargetI
 
 export function isSessionSummaryPatch(value: unknown): value is SessionSummaryPatch {
   if (!isRecord(value)) return false;
-  const hasKnownField = ["reset", "runtimeStatus", "activeSince", "lastActivityAt", "messageCount", "usage", "context"]
+  const hasKnownField = ["reset", "runtimeStatus", "activeSince", "lastActivityAt", "messageCount", "usage", "context", "lastMessage", "lastUserMessageAt", "desktopInputAt"]
     .some((field) => field in value);
   if (!hasKnownField) return false;
   if (value.reset !== undefined && typeof value.reset !== "boolean") return false;
@@ -1369,6 +1449,8 @@ export function isSessionSummaryPatch(value: unknown): value is SessionSummaryPa
     && value.runtimeStatus !== "running" && value.runtimeStatus !== "idle"
     && value.runtimeStatus !== "sleeping" && value.runtimeStatus !== "history") return false;
   if (value.activeSince !== undefined && value.activeSince !== null && !isString(value.activeSince)) return false;
+  if (value.lastMessage !== undefined && (typeof value.lastMessage !== "string" || value.lastMessage.length > 256)) return false;
+  if (!optionalString(value.lastUserMessageAt) || !optionalString(value.desktopInputAt)) return false;
   if (value.lastActivityAt !== undefined && !isString(value.lastActivityAt)) return false;
   if (value.messageCount !== undefined
     && (!Number.isInteger(value.messageCount) || (value.messageCount as number) < 0)) return false;

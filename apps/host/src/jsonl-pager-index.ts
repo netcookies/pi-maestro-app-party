@@ -153,7 +153,7 @@ class MessageRanges {
   }
 }
 
-class PagerIndex {
+export class PagerIndex {
   private ranges = new MessageRanges();
   private firstResults = new Map<string, number>();
   private remainingToolBytes = MAX_TOOL_INDEX_BYTES;
@@ -163,11 +163,12 @@ class PagerIndex {
   private provisional?: { start: number; toolId: string; valid: boolean };
   size = 0;
   generation = "";
+  anchorGeneration = "";
 
   get totalEntries(): number { return this.committedEntries + Number(this.provisional !== undefined); }
   get unterminatedEntryStart(): number | undefined { return this.provisional?.valid ? this.provisional.start : undefined; }
 
-  async extend(fd: FileHandle, end: number): Promise<number> {
+  async extend(fd: FileHandle, end: number, complete = true): Promise<number> {
     const { carry, skipped } = await scanLines(fd, this.size, end, (bytes, range) => {
       const entry = decodeEntry(bytes);
       if (entry === undefined) return;
@@ -187,9 +188,27 @@ class PagerIndex {
     }, this.carry);
     this.carry = carry;
     this.size = end;
-    const entry = carry?.bytes ? decodeEntry(carry.bytes) : undefined;
+    // 分批建索引时，块末尾不是真正的 EOF；半行不能提前获得序号。
+    const entry = complete && carry?.bytes ? decodeEntry(carry.bytes) : undefined;
     this.provisional = carry && entry !== undefined ? { start: carry.start, toolId: toolResultId(entry), valid: entry !== null } : undefined;
     return skipped;
+  }
+
+  /** 按索引限定本批检索的回读量，至少容纳一个检查点区间。 */
+  searchEnd(start: number, maxEntries: number, maxBytes: number): number {
+    const limit = Math.min(start + maxEntries, this.totalEntries);
+    const stride = this.ranges.stride;
+    let end = start, remaining = maxBytes;
+    while (end < limit) {
+      const first = Math.floor(end / stride) * stride;
+      const lower = this.ranges.get(first)?.start ?? this.provisional!.start;
+      const upper = stride === 1 ? this.ranges.get(first)?.end ?? this.size
+        : this.ranges.get(first + stride)?.start ?? this.size;
+      remaining -= upper - lower;
+      if (remaining < 0 && end > start) break;
+      end = Math.min(first + stride, limit);
+    }
+    return end;
   }
 
   firstResult(id: string): number | undefined {
@@ -211,22 +230,26 @@ class PagerIndex {
     return resolved;
   }
 
-  async visitPage(fd: FileHandle, start: number, end: number, visit: (entry: HistoryEntry, ordinal: number) => void): Promise<void> {
+  async visitPage(fd: FileHandle, start: number, end: number, visit: (entry: HistoryEntry, ordinal: number) => boolean | void): Promise<void> {
     if (end <= start) return;
     const rangeAt = (ordinal: number) => this.ranges.get(ordinal) ?? (this.provisional && ordinal === this.committedEntries
       ? { start: this.provisional.start, end: this.size }
       : undefined);
     const stride = this.ranges.stride;
+    let stopped = false;
     const visitRange = async (bytes: ByteRange, ordinal: number, stop: number) => {
       await visitHistoryEntries(fd, bytes.start, bytes.end, (entry, range) => {
         const expected = stride === 1 ? rangeAt(ordinal) : undefined;
         if (expected && (range.start !== expected.start || range.end !== expected.end)) {
           throw new SnapshotChanged("JSONL message no longer matches its indexed range");
         }
-        if (entry && ordinal >= start) visit(entry, ordinal);
+        if (entry && ordinal >= start && visit(entry, ordinal) === false) {
+          stopped = true;
+          return false;
+        }
         return ++ordinal < stop;
       });
-      if (ordinal !== stop) throw new SnapshotChanged("JSONL page no longer matches its indexed ordinals");
+      if (!stopped && ordinal !== stop) throw new SnapshotChanged("JSONL page no longer matches its indexed ordinals");
     };
     if (stride > 1) {
       const first = Math.floor(start / stride) * stride;
@@ -236,7 +259,7 @@ class PagerIndex {
       return;
     }
     // 合并相邻区间，跳过消息之间的元数据和超长记录。
-    for (let ordinal = start; ordinal < end;) {
+    for (let ordinal = start; !stopped && ordinal < end;) {
       const bytes = rangeAt(ordinal)!;
       let stop = ordinal + 1;
       while (stop < end) {
@@ -255,6 +278,8 @@ interface FileStamp {
   stat: BigIntStats;
   fingerprint: string;
   generation: string;
+  anchorGeneration: string;
+  invalidated?: true;
   unterminatedEntryStart?: number;
 }
 
@@ -281,7 +306,9 @@ function releaseReader(): void {
 
 function invalidate(path: string): void {
   cache.delete(path);
-  stamps.delete(path);
+  // 仍用同一有界 LRU 记住已观察到的缺失/失效；不能把它当作一次普通冷读。
+  const stamp = stamps.get(path);
+  if (stamp) stamp.invalidated = true;
 }
 
 function remember<T>(map: Map<string, T>, path: string, entry: T, capacity: number): void {
@@ -312,6 +339,15 @@ async function fingerprint(fd: FileHandle, end: number): Promise<string> {
     digest.update(buffer);
   }
   return digest.digest("hex");
+}
+
+// 与旧绝对游标的进程内代次分开；同一只读快照可以重算，不需要持久化正文或索引。
+function anchorSnapshotGeneration(path: string, stat: BigIntStats, fingerprint: string, invalidation?: string): string {
+  const { dev, ino, birthtimeNs, size, mtimeNs, ctimeNs } = stat;
+  return createHash("sha256").update(JSON.stringify([
+    "jsonl-anchor/v1", path, String(dev), String(ino), String(birthtimeNs), String(size),
+    String(mtimeNs), String(ctimeNs), fingerprint, invalidation ?? null,
+  ])).digest("base64url");
 }
 
 async function isAppend(fd: FileHandle, prior: FileStamp, next: BigIntStats): Promise<boolean> {
@@ -345,7 +381,10 @@ export function warnOversize(path: string, skipped: number, operation = "pager")
   if (skipped) console.warn(`[maestro-mobile] ${operation}: ${path} 跳过 ${skipped} 行超 ${MAX_LINE_BYTES} 字节的异常行`);
 }
 
-export async function withPagerIndex<T>(path: string, visit: (fd: FileHandle, index: PagerIndex) => Promise<T>, history?: HistoryIdentity): Promise<T | undefined> {
+export async function withPagerIndex<T>(
+  path: string, visit: (fd: FileHandle, index: PagerIndex, size: number) => Promise<T>, history?: HistoryIdentity,
+  { maxGrowth = Infinity, ifMissing }: { maxGrowth?: number; ifMissing?: () => T } = {},
+): Promise<T | undefined> {
   // 同一文件的索引扩展与区间读取互斥。
   const previous = inFlight.get(path);
   let release!: () => void;
@@ -359,14 +398,15 @@ export async function withPagerIndex<T>(path: string, visit: (fd: FileHandle, in
       fd = history ? await openHistoryFile(path) : await open(path, "r");
     } catch (error) {
       invalidate(path);
-      if (!history && (error as NodeJS.ErrnoException).code === "ENOENT") return;
+      if (!history && (error as NodeJS.ErrnoException).code === "ENOENT") return ifMissing?.();
       throw error;
     }
     for (let attempt = 0; attempt < 2; attempt++) {
       const current = await fd.stat({ bigint: true });
       if (!current.isFile()) { invalidate(path); return; }
       if (history) await verifyHistoryHeader(fd, path, history, current);
-      const prior = stamps.get(path);
+      const previousStamp = stamps.get(path);
+      const prior = previousStamp?.invalidated ? undefined : previousStamp;
       try {
         const unchanged = prior !== undefined && sameSnapshot(prior.stat, current);
         const appended = prior !== undefined && !unchanged && await isAppend(fd, prior, current);
@@ -377,11 +417,17 @@ export async function withPagerIndex<T>(path: string, visit: (fd: FileHandle, in
         const size = Number(current.size);
         // 索引前固定指纹，防止并发改写混入当前快照。
         const checkedFingerprint = unchanged ? prior.fingerprint : await fingerprint(fd, size);
-        const skipped = index.size < size ? await index.extend(fd, size) : 0;
-        const stamp = unchanged ? prior : {
-          stat: current, generation: index.generation, fingerprint: checkedFingerprint, unterminatedEntryStart: index.unterminatedEntryStart,
+        // 能核实连续追加就保持原锚点。冷读只认当前快照，不能用旧短前缀证明追加过的记录未变。
+        const observedBreak = previousStamp?.invalidated && sameSnapshot(previousStamp.stat, current);
+        index.anchorGeneration = sameGeneration ? prior.anchorGeneration
+          : anchorSnapshotGeneration(path, current, checkedFingerprint, observedBreak ? index.generation : undefined);
+        const end = Math.min(size, index.size + maxGrowth);
+        const skipped = index.size < end ? await index.extend(fd, end, end === size) : 0;
+        const stamp: FileStamp = {
+          stat: current, fingerprint: checkedFingerprint, generation: index.generation, anchorGeneration: index.anchorGeneration,
+          unterminatedEntryStart: end === size ? index.unterminatedEntryStart : unchanged ? prior.unterminatedEntryStart : undefined,
         };
-        const result = await visit(fd, index);
+        const result = await visit(fd, index, size);
         const after = await fd.stat({ bigint: true });
         if (sameSnapshot(current, after) || (!history && await isAppend(fd, stamp, after))) {
           remember(cache, path, index, MAX_FILES);
@@ -396,7 +442,7 @@ export async function withPagerIndex<T>(path: string, visit: (fd: FileHandle, in
     }
     if (history) throw new Error("target_unavailable");
   } finally {
-    if (!cache.has(path)) stamps.delete(path);
+    if (!cache.has(path) && !stamps.get(path)?.invalidated) stamps.delete(path);
     try { await fd?.close(); } finally {
       if (inFlight.get(path) === done) inFlight.delete(path);
       releaseReader();

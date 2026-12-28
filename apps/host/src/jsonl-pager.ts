@@ -1,11 +1,11 @@
 /** 游标按消息记录计数，而非渲染项数。 */
-import { open } from "node:fs/promises";
+import { open, type FileHandle } from "node:fs/promises";
 import { openHistoryFile, verifyHistoryHeader, type HistoryIdentity } from "./pi/pi-session-history.js";
 import type { TimelineItem, JsonValue } from "@maestro-mobile/shared";
 import { classifyCustomMessage, isSystemContinuationPrompt } from "./timeline-notice.js";
 import { imageBlocksFromContent, materializeImages } from "./image-cache.js";
 import { normalizeHostError } from "./host-error.js";
-import { type HistoryEntry, sameSnapshot, toolResultId, toolToken, visitHistoryEntries, warnOversize, withPagerIndex } from "./jsonl-pager-index.js";
+import { type HistoryEntry, type PagerIndex, sameSnapshot, toolResultId, toolToken, visitHistoryEntries, warnOversize, withPagerIndex } from "./jsonl-pager-index.js";
 
 export interface PageResult {
   items: TimelineItem[];
@@ -48,31 +48,51 @@ async function readWindow(filePath: string, limit: number, skip: number, absolut
     const end = Math.max(0, Math.floor(absoluteEnd ?? (totalEntries - skip)) || 0);
     const count = Math.max(0, Math.floor(limit) || 0);
     const start = count === Infinity ? 0 : Math.max(0, end - count);
-    const projected: { item: TimelineItem; resultOrdinal?: number }[] = [];
-    const unknown = new Set<string>();
-    const toolState: ToolState = {
-      acceptResult: (id, ordinal) => (index.firstResult(id) ?? ordinal) === ordinal,
-      hasResult: (id) => index.firstResult(id) !== undefined,
-    };
-    await index.visitPage(fd, start, Math.min(end, totalEntries), (entry, ordinal) => {
-      const resultOrdinal = toolResultId(entry) ? ordinal : undefined;
-      for (const item of projectEntry(entry, ordinal, toolState)) {
-        if (item.toolCallId && !toolState.hasResult(item.toolCallId)) unknown.add(item.toolCallId);
-        projected.push({ item, resultOrdinal });
-      }
-    });
-    const resolved = await index.resolveUncachedResults(fd, unknown);
-    const items: TimelineItem[] = [];
-    for (const { item, resultOrdinal } of projected) {
-      if (item.toolCallId) {
-        const first = index.firstResult(item.toolCallId) ?? resolved.get(item.toolCallId);
-        if (resultOrdinal !== undefined && resultOrdinal !== first) continue;
-        if (first !== undefined) item.status = "completed";
-      }
-      items.push(item);
-    }
+    const items = await projectPage(fd, index, start, Math.min(end, totalEntries));
     return { items, hasMore: start > 0, cursor: absoluteEnd === undefined ? skip + end - start : start, totalEntries, fileGeneration };
   }, history) ?? emptyPage();
+}
+
+interface ProjectionOptions {
+  select?: (item: TimelineItem, ordinal: number, entry: HistoryEntry) => TimelineItem | undefined;
+  loadImages?: boolean;
+  // 搜索页只用已有工具索引，超限 ID 改由检索游标分批去重。
+  searchDone?: () => boolean;
+}
+
+/** 所有按序号读取的接口共用同一投影和工具去重逻辑；在保留本页前先裁剪正文。 */
+export async function projectPage(
+  fd: FileHandle, index: PagerIndex, start: number, end: number,
+  { select, loadImages = true, searchDone }: ProjectionOptions = {},
+): Promise<TimelineItem[]> {
+  const projected: { item: TimelineItem; resultOrdinal?: number }[] = [];
+  const unknown = new Set<string>();
+  const toolState: ToolState = {
+    acceptResult: (id, ordinal) => (index.firstResult(id) ?? ordinal) === ordinal,
+    hasResult: (id) => index.firstResult(id) !== undefined,
+  };
+  await index.visitPage(fd, start, end, (entry, ordinal) => {
+    const resultOrdinal = toolResultId(entry) ? ordinal : undefined;
+    for (const raw of projectEntry(entry, ordinal, toolState, loadImages)) {
+      const item = select ? select(raw, ordinal, entry) : raw;
+      if (!item) continue;
+      if (!searchDone && item.toolCallId && !toolState.hasResult(item.toolCallId)) unknown.add(item.toolCallId);
+      projected.push({ item, resultOrdinal });
+      if (searchDone?.()) return false;
+    }
+  });
+  if (searchDone) return projected.map(({ item }) => item);
+  const resolved = await index.resolveUncachedResults(fd, unknown);
+  const items: TimelineItem[] = [];
+  for (const { item, resultOrdinal } of projected) {
+    if (item.toolCallId) {
+      const first = index.firstResult(item.toolCallId) ?? resolved.get(item.toolCallId);
+      if (resultOrdinal !== undefined && resultOrdinal !== first) continue;
+      if (first !== undefined) item.status = "completed";
+    }
+    items.push(item);
+  }
+  return items;
 }
 
 interface ToolState {
@@ -102,7 +122,7 @@ function toCreatedAt(timestamp: number): string {
   return timestamp > 0 && timestamp <= 8.64e15 ? new Date(timestamp).toISOString() : "";
 }
 
-function projectEntry(entry: HistoryEntry, index: number, toolState: ToolState): TimelineItem[] {
+function projectEntry(entry: HistoryEntry, index: number, toolState: ToolState, loadImages = true): TimelineItem[] {
   // 支持跨窗口注入的 custom_message（按 timeline-notice 单一函数分类为 notice 或 user）
   if (entry.type === "custom_message") {
     const classified = classifyCustomMessage(entry);
@@ -164,7 +184,7 @@ function projectEntry(entry: HistoryEntry, index: number, toolState: ToolState):
         createdAt,
       }];
     }
-    const imagePaths = materializeImages(imageBlocksFromContent(Array.isArray(msg.content) ? msg.content.filter((block) => block != null) : msg.content));
+    const imagePaths = loadImages ? materializeImages(imageBlocksFromContent(Array.isArray(msg.content) ? msg.content.filter((block) => block != null) : msg.content)) : [];
     if (!text && imagePaths.length === 0) return [];
     return [{
       id: `replay-user-${index}`,

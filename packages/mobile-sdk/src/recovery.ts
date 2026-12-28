@@ -8,7 +8,7 @@ import type {
   SessionHistoryPage,
   SessionTargetIdentity,
 } from "./protocol/index.js";
-import { HISTORY_CHANGED, isExecutionProjection, isSessionTargetIdentity, sessionTargetKey } from "./protocol/index.js";
+import { HISTORY_CHANGED, isExecutionProjection, isSessionTargetIdentity, isSessionWindowBounds, isTimelineItem, sessionTargetKey } from "./protocol/index.js";
 
 const SNAPSHOT_OVERLAP_TYPES = new Set<HostEvent["type"]>([
   "session_updated", "timeline_item", "timeline_delta", "timeline_snapshot", "session_summary_updated",
@@ -16,7 +16,7 @@ const SNAPSHOT_OVERLAP_TYPES = new Set<HostEvent["type"]>([
 export const DEFAULT_RECOVERY_BUFFER_BYTES = 32 * 1024 * 1024;
 type RecoveryClient = Pick<MobileClient,
   "getSnapshot" | "getExecutionProjections" | "sendCommand" | "onEvent" | "onConnectionState" | "connectionState"
-> & Partial<Pick<MobileClient, "listHostSessions">>;
+> & Partial<Pick<MobileClient, "listHostSessions" | "readSessionWindow">>;
 export type RecoveryBootstrapQuery = "execution_projections" | "maestro_state" | "host_sessions";
 export type RecoveryUpdate =
   | { type: "reset"; generation: number }
@@ -100,6 +100,9 @@ function assertSnapshot(value: unknown, target: SessionTargetIdentity): asserts 
     || !value.timeline.every((item) => isRecord(item) && typeof item.id === "string" && typeof item.text === "string"
       && typeof item.createdAt === "string" && ["user", "assistant", "thinking", "tool", "system", "notice"].includes(String(item.kind)))
     || !isNonNegativeInteger(value.nextSeq) || (value.wireSeq !== undefined && !isNonNegativeInteger(value.wireSeq))
+    || (value.window !== undefined && (!isSessionWindowBounds(value.window) || value.session.cwd !== target.normalizedCwd
+      || !value.timeline.every((item) => isTimelineItem(item) && item.anchor && isSessionWindowBounds(value.window)
+        && item.anchor.generation === value.window.generation && item.anchor.index >= value.window.start && item.anchor.index < value.window.end)))
     || (value.historyAvailable !== undefined && typeof value.historyAvailable !== "boolean")
     || (value.hasMoreHistory !== undefined && typeof value.hasMoreHistory !== "boolean")) {
     throw new RecoveryInvalidResponseError("snapshot");
@@ -156,6 +159,7 @@ export function createMobileRecovery(client: RecoveryClient, options: RecoveryOp
   let refreshController: AbortController | null = null;
   const listeners = new Set<(update: RecoveryUpdate) => void>();
   const flights = new Map<string, Flight>();
+  const historyEdges = new Map<string, NonNullable<SessionSnapshot["window"]>>();
   const watermarks = new Map<string, Watermark>();
   const independentSeq = new Map<string, number>();
 
@@ -246,6 +250,8 @@ export function createMobileRecovery(client: RecoveryClient, options: RecoveryOp
       if (wireSeq !== undefined && item.event.seq < wireSeq) continue;
       if (acceptSequenced(item.event)) replayedEvents.push(item.event);
     }
+    if (raw.window) historyEdges.set(flight.key, raw.window);
+    else historyEdges.delete(flight.key);
     const outcome: RecoveryOutcome = { status: "applied", generation, requestGeneration: flight.requestGeneration, snapshot: raw, replayedEvents };
     flight.resolve(outcome);
     emit({ type: "snapshot", generation, requestGeneration: flight.requestGeneration, target: flight.target, snapshot: raw, replayedEvents });
@@ -298,6 +304,7 @@ export function createMobileRecovery(client: RecoveryClient, options: RecoveryOp
     refreshController = null;
     refreshFlight = null;
     watermarks.clear();
+    historyEdges.clear();
     independentSeq.clear();
     emit({ type: "reset", generation });
   };
@@ -348,6 +355,18 @@ export function createMobileRecovery(client: RecoveryClient, options: RecoveryOp
     async loadMoreHistory(target, count) {
       const requestedGeneration = generation;
       try {
+        const key = sessionTargetKey(target);
+        const edge = historyEdges.get(key);
+        if (edge && client.readSessionWindow) {
+          if (edge.start === 0) return { items: [], hasMore: false, totalEntries: edge.totalEntries };
+          const { items, ...bounds } = await client.readSessionWindow(target, {
+            direction: "before", limit: count ?? 100, anchor: { generation: edge.generation, index: edge.start },
+          });
+          if (disposed || generation !== requestedGeneration || historyEdges.get(key) !== edge) throw new RecoveryCancelledError();
+          if (bounds.end !== edge.start || bounds.start >= edge.start) throw new RecoveryInvalidResponseError("history");
+          historyEdges.set(key, bounds);
+          return { items, hasMore: bounds.start > 0, totalEntries: bounds.totalEntries };
+        }
         const page = await client.sendCommand({ type: "load_more_history", sessionId: target.sessionId, target, count });
         if (disposed || generation !== requestedGeneration) throw new RecoveryCancelledError();
         if (!isRecord(page) || !Array.isArray(page.items) || typeof page.hasMore !== "boolean" || !isNonNegativeInteger(page.totalEntries)) {
@@ -371,7 +390,7 @@ export function createMobileRecovery(client: RecoveryClient, options: RecoveryOp
       for (const flight of [...flights.values()]) cancelFlight(flight, "disposed", false);
       refreshController?.abort();
       refreshController = null; refreshFlight = null; activeTarget = null;
-      watermarks.clear(); independentSeq.clear(); listeners.clear();
+      watermarks.clear(); historyEdges.clear(); independentSeq.clear(); listeners.clear();
       coordinators.delete(client);
     },
   };

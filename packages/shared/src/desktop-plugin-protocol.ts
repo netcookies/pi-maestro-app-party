@@ -286,6 +286,8 @@ export interface DesktopPluginRequest {
 export type DesktopPluginRuntimeStatus = Extract<SessionRuntimeStatus, "running" | "idle">;
 export type DesktopPluginSessionSummary = Omit<SessionSummaryPatch, "runtimeStatus"> & {
   runtimeStatus: DesktopPluginRuntimeStatus;
+  /** Final result of this Pi run, on idle summaries only. Omitted when unavailable. */
+  settledOutcome?: "succeeded" | "failed" | "aborted";
 };
 
 /** A bounded same-process execution projection; the authenticated connection supplies its target. */
@@ -850,9 +852,23 @@ function isBoundedText(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= DESKTOP_PLUGIN_MAX_EXECUTION_TEXT_LENGTH;
 }
 
+function optionalSummaryTimestamp(value: string | undefined): boolean {
+  if (value === undefined) return true;
+  if (value.length > 27) return false;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return false;
+  const iso = date.toISOString();
+  return value === iso || value === iso.replace(/\.000Z$/, "Z");
+}
+
 export function isDesktopPluginSessionSummary(value: unknown): value is DesktopPluginSessionSummary {
+  // 附加字段可缺省；旧插件和旧快照无需填占位值，也不改变事件协商或协议版本。
   return isSessionSummaryPatch(value)
-    && (value.runtimeStatus === "running" || value.runtimeStatus === "idle");
+    && (value.runtimeStatus === "running" || value.runtimeStatus === "idle")
+    && (!("settledOutcome" in value) || value.settledOutcome === undefined || (value.runtimeStatus === "idle"
+      && (value.settledOutcome === "succeeded" || value.settledOutcome === "failed" || value.settledOutcome === "aborted")))
+    && optionalSummaryTimestamp(value.lastUserMessageAt)
+    && optionalSummaryTimestamp(value.desktopInputAt);
 }
 
 export function isExtensionUiResponse(value: unknown): value is ExtensionUiResponse {

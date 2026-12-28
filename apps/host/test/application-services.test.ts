@@ -45,6 +45,28 @@ describe("SessionDirectory", () => {
     expect(directory.resolve(identity)?.messageCount).toBeUndefined();
     expect(directory.resolve(identity)?.usage).toBeUndefined();
   });
+
+  it("deduplicates preview patches and resets only the matching exact target", () => {
+    const directory = new SessionDirectory();
+    const target = directory.registerDesktopTarget({ sessionId: "same", endpointId: "e", normalizedCwd: "/work/app", processGeneration: "1" }, []);
+    const sibling = directory.registerDesktopTarget({ ...target, processGeneration: "2" }, []);
+    const fields = { lastMessage: "old preview", lastUserMessageAt: "2026-01-01T00:00:00.000Z", desktopInputAt: "2026-01-01T00:00:01.000Z" };
+    const initial = directory.updateDesktopSummary(target, fields)!;
+    expect(initial.patch).toEqual({ ...fields, reset: false });
+    expect(directory.updateDesktopSummary(target, fields)).toBeUndefined();
+    expect(directory.resolve(target)).toMatchObject({ ...fields, summaryRevision: initial.revision });
+    directory.updateDesktopSummary(sibling, { lastMessage: "sibling" });
+    const reset = directory.updateDesktopSummary(target, { reset: true, lastMessage: fields.lastMessage, messageCount: 1 });
+    expect(reset?.patch).toEqual({ reset: true, lastMessage: fields.lastMessage, messageCount: 1 });
+    expect(reset?.revision).toBeGreaterThan(initial.revision);
+    expect(directory.resolve(target)).not.toHaveProperty("desktopInputAt");
+    expect(directory.resolve(target)).not.toHaveProperty("lastUserMessageAt");
+    expect(directory.updateDesktopSummary(target, reset!.patch)).toBeUndefined();
+    expect(directory.resolve(sibling)?.lastMessage).toBe("sibling");
+    directory.clearDesktopSummary(target, "idle");
+    expect(directory.resolve(target)).not.toHaveProperty("lastMessage");
+    expect(directory.resolve(target)).not.toHaveProperty("summaryRevision");
+  });
 });
 
 describe("SessionCommandService", () => {
@@ -105,7 +127,10 @@ describe("SessionQueryService", () => {
     for (let i = 0; i < 5000; i++) {
       directory.registerHistoryTarget({ sessionId: `h${i}`, endpointId: "history", normalizedCwd: "/app", processGeneration: "persisted" }, `/app/${i}.jsonl`);
     }
-    const source = { listSessions: vi.fn(async () => { throw new Error("history offline"); }) };
+    const source = {
+      listSessions: vi.fn(async () => { throw new Error("history offline"); }),
+      readHistoryPreviews: vi.fn(),
+    };
     const current = directory.registerDesktopTarget({ sessionId: "current", endpointId: "e", normalizedCwd: "/app", processGeneration: "1" }, ["prompt"]);
     const monitors = Array.from({ length: 3 }, (_, i) => directory.registerDesktopTarget({ ...current, sessionId: `monitor-${i}` }, ["abort"]));
     const windows = [...monitors, { ...current, sessionId: "sleeping" }].map((target, i) => ({
@@ -127,7 +152,45 @@ describe("SessionQueryService", () => {
     expect(page.sessions.find((item) => item.id === "sleeping")?.presentation?.control.mode).toBe("readonly");
     expect(await service.list({ scope: "monitor", limit: 100 })).toMatchObject({ total: 3, hasMore: false });
     expect(source.listSessions).not.toHaveBeenCalled();
+    expect(source.readHistoryPreviews).not.toHaveBeenCalled();
     await expect(service.list()).rejects.toThrow("history offline");
+  });
+
+  it("does not inherit history preview or input timestamps across targets with the same session ID", async () => {
+    const directory = new SessionDirectory();
+    const target = directory.registerDesktopTarget({ sessionId: "s", endpointId: "e", normalizedCwd: "/work/app", processGeneration: "1" }, [], { sessionFile: "/work/app/s.jsonl" });
+    const sibling = directory.registerDesktopTarget({ ...target, processGeneration: "2" }, [], { sessionFile: "/work/app/s.jsonl" });
+    const other = directory.registerDesktopTarget({ ...target, normalizedCwd: "/work/other" }, []);
+    const time = "2026-01-02T00:00:00.000Z";
+    directory.updateDesktopSummary(target, { lastMessage: "live", lastUserMessageAt: time, desktopInputAt: time, lastActivityAt: time });
+    const listSessions = vi.fn(async () => [{ id: "s", cwd: "/work/app", path: "/work/app/s.jsonl", lastMessage: "history", lastUserMessageAt: time, desktopInputAt: time }]);
+    const service = new SessionQueryService({ listSessions }, directory, undefined, () => Date.parse("2026-01-01T00:00:00.000Z"));
+    const current = await service.list({ scope: "current" });
+    expect(current.sessions[0]).toMatchObject({ target, lastMessage: "live", lastUserMessageAt: time, desktopInputAt: time, updatedAt: time });
+    expect(listSessions).not.toHaveBeenCalled();
+    const all = await service.list();
+    for (const identity of [sibling, other]) {
+      const row = all.sessions.find((session) => JSON.stringify(session.target) === JSON.stringify(identity));
+      expect(row).toBeDefined();
+      expect(row).not.toHaveProperty("lastMessage");
+      expect(row).not.toHaveProperty("lastUserMessageAt");
+      expect(row).not.toHaveProperty("desktopInputAt");
+    }
+    const history = all.sessions.find((session) => session.runtimeStatus === "history");
+    expect(history).toMatchObject({ lastMessage: "history", lastUserMessageAt: time });
+    expect(history).not.toHaveProperty("desktopInputAt");
+    expect((await service.list({ latestForCwds: ["/work/app"] })).sessions.every((session) => session.cwd === "/work/app")).toBe(true);
+  });
+
+  it("preserves the list message count for read receipts and refreshes it on changes", async () => {
+    const directory = new SessionDirectory();
+    const row = { id: "history", path: "/one/s.jsonl", cwd: "/one", messageCount: 12 };
+    const service = new SessionQueryService({ listSessions: async () => [row] }, directory);
+    const target = (await service.list()).sessions[0]!.target!;
+    expect((await service.snapshot(target, false)).value?.session.messageCount).toBe(12);
+    row.messageCount++;
+    await service.list();
+    expect((await service.snapshot(target, false)).value?.session.messageCount).toBe(13);
   });
 
   it("keeps history scoped, prunes deleted records and does not revise unchanged registrations", async () => {

@@ -20,6 +20,7 @@ import type {
   MobilePlanRefineUpdate,
 } from "./mobile-plan-refine-protocol.js";
 import { isMobilePlanRefineEvent } from "./mobile-plan-refine-protocol.js";
+import { sessionTargetKey, type SessionTargetIdentity } from "./protocol.js";
 
 export type PlanRefineState =
   | { kind: "idle" }
@@ -45,6 +46,24 @@ export class PlanRefineTracker {
   private state: PlanRefineState = { kind: "idle" };
   private readonly listeners = new Set<PlanRefineStateListener>();
   private snapshotRequests = 0;
+  private boundTarget?: SessionTargetIdentity;
+
+  get target(): SessionTargetIdentity | undefined { return this.boundTarget; }
+
+  /** 只有完整快照能切换目标；不同窗口即使使用相同操作编号也不能共享增量。 */
+  applyForTarget(target: SessionTargetIdentity, event: unknown) {
+    if (!isMobilePlanRefineEvent(event)) return "ignored";
+    const sameTarget = this.boundTarget && sessionTargetKey(this.boundTarget) === sessionTargetKey(target);
+    const current = this.current;
+    const sameOperation = current.kind === "live" && current.snapshot.refineSessionId === event.refineSessionId
+      && current.snapshot.operationId === event.operationId && current.snapshot.planRequestId === event.planRequestId;
+    if (!sameTarget || !sameOperation) {
+      if (event.type !== "plan_refine_snapshot") return "ignored";
+      this.state = { kind: "idle" };
+      this.boundTarget = { ...target };
+    }
+    return this.apply(event);
+  }
 
   constructor(private readonly options: {
     /** Called when a gap is detected and a snapshot must be re-requested. */
@@ -66,6 +85,7 @@ export class PlanRefineTracker {
   }
 
   reset(): void {
+    this.boundTarget = undefined;
     this.emit({ kind: "idle" });
   }
 
